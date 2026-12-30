@@ -619,6 +619,21 @@ fn open_startup_folder() -> Result<(), String> {
 }
 
 #[tauri::command]
+fn prepare_drag_shortcut(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let s = state.current_settings();
+    let root = app_root();
+    let lnk = autostart::create_local_shortcut(s.start_minimized, s.autostart_broadcast, &root)
+        .map_err(|e| e.message)?;
+    let startup = autostart::startup_folder();
+    let _ = std::fs::create_dir_all(&startup);
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{}", lnk.display()))
+        .spawn();
+    let _ = std::process::Command::new("explorer.exe").arg(&startup).spawn();
+    Ok(format!("已生成 {}，拖入已打开的启动文件夹即可", lnk.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+#[tauri::command]
 fn pick_file(title: Option<String>) -> Option<String> {
     let mut dlg = rfd::FileDialog::new();
     if let Some(t) = title {
@@ -786,6 +801,7 @@ fn main() {
             set_autostart,
             open_plugin_dir,
             open_startup_folder,
+            prepare_drag_shortcut,
             pick_file,
             pick_folder
         ])

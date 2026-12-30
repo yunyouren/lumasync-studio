@@ -39,14 +39,17 @@ try {
     if (-not (Test-Path $TargetExe)) { throw "Built exe not found: $TargetExe" }
 
     Write-Host "[3/4] Staging single-EXE portable release..." -ForegroundColor Cyan
-    if (Test-Path $ReleaseDir) { Remove-Item $ReleaseDir -Recurse -Force }
-    New-Item -ItemType Directory -Path $ReleaseDir | Out-Null
+    if (-not (Test-Path $ReleaseDir)) {
+        New-Item -ItemType Directory -Path $ReleaseDir | Out-Null
+    }
     Copy-Item $TargetExe (Join-Path $ReleaseDir "LumasyncStudio.exe") -Force
 
     foreach ($dir in @("profiles", "my_plugins", "examples")) {
         $src = Join-Path $RepoDir $dir
+        $dst = Join-Path $ReleaseDir $dir
         if (Test-Path $src) {
-            Copy-Item $src (Join-Path $ReleaseDir $dir) -Recurse -Force
+            if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
+            Copy-Item $src $dst -Recurse -Force
         }
     }
     foreach ($file in @("demo_poster.png", "README.md")) {

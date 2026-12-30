@@ -89,8 +89,13 @@ fn ps_quote(s: &str) -> String {
 }
 
 fn run_ps(script: &str) -> Result<String, String> {
+    let wrapped = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         $OutputEncoding = [System.Text.Encoding]::UTF8; \
+         {script}"
+    );
     let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &wrapped])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("启动 PowerShell 失败: {e}"))?;
@@ -186,12 +191,19 @@ pub fn create_startup_shortcut(
         ps_quote(&target),
     );
     if let Err(msg) = run_ps(&script) {
+        let low = msg.to_ascii_lowercase();
         let denied = msg.contains("拒绝")
-            || msg.to_ascii_lowercase().contains("access")
-            || msg.contains("UnauthorizedAccess");
+            || low.contains("access")
+            || msg.contains("UnauthorizedAccess")
+            || msg.contains("PermissionDenied");
+        let clean = if denied {
+            "启动文件夹写入被安全软件拦截（UnauthorizedAccessException），请在火绒信任区放行 LumasyncStudio.exe，或点击「生成快捷方式并打开目录」手动拖入。".into()
+        } else {
+            format!("创建启动快捷方式失败：{msg}")
+        };
         return Err(AutostartError {
             permission_denied: denied,
-            message: msg,
+            message: clean,
         });
     }
     if !lnk.is_file() {
@@ -202,6 +214,43 @@ pub fn create_startup_shortcut(
     }
     if let Ok(mut c) = cache().lock() {
         c.clear();
+    }
+    Ok(lnk)
+}
+
+/// Create a ready-to-drag shortcut inside the app directory (always writable).
+pub fn create_local_shortcut(
+    minimized: bool,
+    autostart_broadcast: bool,
+    target_dir: &Path,
+) -> Result<PathBuf, AutostartError> {
+    let (target, args, workdir) = expected_parts(minimized, autostart_broadcast);
+    let lnk = target_dir.join("LumasyncStudio_开机自启.lnk");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $sh = New-Object -ComObject WScript.Shell; \
+         $sc = $sh.CreateShortcut({}); \
+         $sc.TargetPath = {}; \
+         $sc.Arguments = {}; \
+         $sc.WorkingDirectory = {}; \
+         $sc.Description = 'Lumasync Studio (拖入启动文件夹即可开机自启)'; \
+         $sc.IconLocation = {}; \
+         $sc.Save()",
+        ps_quote(&lnk.to_string_lossy()),
+        ps_quote(&target),
+        ps_quote(&args),
+        ps_quote(&workdir),
+        ps_quote(&target),
+    );
+    run_ps(&script).map_err(|msg| AutostartError {
+        permission_denied: false,
+        message: format!("生成本地快捷方式失败：{msg}"),
+    })?;
+    if !lnk.is_file() {
+        return Err(AutostartError {
+            permission_denied: false,
+            message: "本地快捷方式未能生成".into(),
+        });
     }
     Ok(lnk)
 }

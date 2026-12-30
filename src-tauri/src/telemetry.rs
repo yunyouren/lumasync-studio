@@ -9,7 +9,7 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use sysinfo::{Disks, Networks, System};
+use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -80,19 +80,28 @@ impl SystemTelemetry {
         std::thread::Builder::new()
             .name("lumasync-sys".into())
             .spawn(move || {
-                let mut sys = System::new_all();
+                let mut sys = System::new_with_specifics(
+                    RefreshKind::nothing()
+                        .with_cpu(CpuRefreshKind::nothing().with_cpu_usage().with_frequency())
+                        .with_memory(MemoryRefreshKind::nothing().with_ram()),
+                );
                 let mut networks = Networks::new_with_refreshed_list();
                 let mut disks = Disks::new_with_refreshed_list();
                 let mut last_net_at = Instant::now();
+                let mut last_disk_at = Instant::now() - Duration::from_secs(10);
                 let mut last_gpu_at = Instant::now() - Duration::from_secs(10);
                 let mut gpu_cache: Option<GpuSnapshot> = None;
                 let mut gpu_failures = 0u32;
                 let mut gpu_enabled = true;
 
                 loop {
-                    sys.refresh_cpu_all();
-                    sys.refresh_memory();
-                    disks.refresh(false);
+                    sys.refresh_cpu_usage();
+                    sys.refresh_cpu_frequency();
+                    sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+                    if last_disk_at.elapsed() >= Duration::from_secs(5) {
+                        last_disk_at = Instant::now();
+                        disks.refresh(false);
+                    }
 
                     let cpu = sys.global_cpu_usage();
                     let freq = sys

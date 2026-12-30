@@ -2,7 +2,6 @@
 
 use crate::protocol::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use crate::theme::{parse_hex_color, Rgba, ScreenTheme};
-use fontdue::{Font, FontSettings};
 use image::imageops::FilterType;
 use image::{ImageFormat, RgbaImage};
 use std::collections::HashMap;
@@ -13,6 +12,7 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Pixmap, Point,
     SpreadMode, Stroke, Transform,
 };
+use ttf_parser::{Face, OutlineBuilder, Tag};
 
 pub const SS: u32 = 2;
 pub const CW: u32 = (SCREEN_WIDTH as u32) * SS; // 856
@@ -30,60 +30,191 @@ pub enum FontRole {
     Regular,
 }
 
-pub struct FontBank {
-    display: Font,
-    mono: Font,
-    cn_bold: Font,
-    cn_reg: Font,
-    glyph_cache: Mutex<HashMap<(u8, u16, char), (fontdue::Metrics, Vec<u8>)>>,
+/// Zero-copy read-only font bytes (OS memory-mapped on Windows, 0 MB private heap).
+enum FontData {
+    #[cfg(windows)]
+    Mapped {
+        file: windows::Win32::Foundation::HANDLE,
+        mapping: windows::Win32::Foundation::HANDLE,
+        view: windows::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+        len: usize,
+    },
+    Owned(Vec<u8>),
+    Empty,
 }
 
-fn load_font_file(candidates: &[&str], fallback: &[u8]) -> Font {
-    let settings = FontSettings {
-        collection_index: 0,
-        scale: 48.0,
-        load_substitutions: true,
-    };
-    for p in candidates {
-        if Path::new(p).is_file() {
-            if let Ok(bytes) = std::fs::read(p) {
-                if let Ok(font) = Font::from_bytes(bytes, settings) {
-                    return font;
+unsafe impl Send for FontData {}
+unsafe impl Sync for FontData {}
+
+impl FontData {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            #[cfg(windows)]
+            FontData::Mapped { view, len, .. } => unsafe {
+                std::slice::from_raw_parts(view.Value as *const u8, *len)
+            },
+            FontData::Owned(v) => v.as_slice(),
+            FontData::Empty => &[],
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    fn open(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        let len = meta.len() as usize;
+        if len == 0 {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::core::PCWSTR;
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::Storage::FileSystem::{
+                CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_DELETE,
+                FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+            };
+            use windows::Win32::System::Memory::{
+                CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+            };
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            unsafe {
+                if let Ok(file) = CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    FILE_GENERIC_READ.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                ) {
+                    if let Ok(mapping) =
+                        CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, PCWSTR::null())
+                    {
+                        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len);
+                        if !view.Value.is_null() {
+                            return Some(FontData::Mapped {
+                                file,
+                                mapping,
+                                view,
+                                len,
+                            });
+                        }
+                        let _ = CloseHandle(mapping);
+                    }
+                    let _ = CloseHandle(file);
                 }
             }
         }
+        std::fs::read(path).ok().map(FontData::Owned)
     }
-    Font::from_bytes(fallback, settings).expect("fallback font must load")
+}
+
+impl Drop for FontData {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let FontData::Mapped {
+            file,
+            mapping,
+            view,
+            ..
+        } = self
+        {
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::System::Memory::UnmapViewOfFile;
+            unsafe {
+                let _ = UnmapViewOfFile(*view);
+                let _ = CloseHandle(*mapping);
+                let _ = CloseHandle(*file);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedGlyph {
+    xmin: i32,
+    ymin: i32,
+    width: usize,
+    height: usize,
+    advance_width: f32,
+    bitmap: Vec<u8>,
+}
+
+struct SkiaOutline(PathBuilder);
+
+impl OutlineBuilder for SkiaOutline {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x, y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x, y);
+    }
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.0.quad_to(x1, y1, x, y);
+    }
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.0.cubic_to(x1, y1, x2, y2, x, y);
+    }
+    fn close(&mut self) {
+        self.0.close();
+    }
+}
+
+pub struct FontBank {
+    display: FontData,
+    mono: FontData,
+    cn_bold: FontData,
+    cn_reg: FontData,
+    glyph_cache: Mutex<HashMap<(u8, u16, char), CachedGlyph>>,
+}
+
+fn open_first_font(candidates: &[&str]) -> FontData {
+    for p in candidates {
+        let path = Path::new(p);
+        if path.is_file() {
+            if let Some(fd) = FontData::open(path) {
+                return fd;
+            }
+        }
+    }
+    FontData::Empty
+}
+
+fn parse_face(data: &FontData, semibold: bool) -> Option<Face<'_>> {
+    let bytes = data.as_slice();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut face = Face::parse(bytes, 0).ok()?;
+    if semibold && face.is_variable() {
+        face.set_variation(Tag::from_bytes(b"wght"), 600.0);
+    }
+    Some(face)
 }
 
 impl FontBank {
     pub fn load() -> Arc<Self> {
-        let cn_bold_bytes = std::fs::read(r"C:\Windows\Fonts\msyhbd.ttc")
-            .or_else(|_| std::fs::read(r"C:\Windows\Fonts\simhei.ttf"))
-            .unwrap_or_default();
-        let cn_reg_bytes = std::fs::read(r"C:\Windows\Fonts\msyh.ttc")
-            .unwrap_or_else(|_| cn_bold_bytes.clone());
-        let display = load_font_file(
-            &[
-                r"C:\Windows\Fonts\bahnschrift.ttf",
-                r"C:\Windows\Fonts\segoeuib.ttf",
-                r"C:\Windows\Fonts\arialbd.ttf",
-            ],
-            &cn_bold_bytes,
-        );
-        let mono = load_font_file(
-            &[r"C:\Windows\Fonts\consolab.ttf", r"C:\Windows\Fonts\consola.ttf"],
-            &cn_bold_bytes,
-        );
-        let settings = FontSettings {
-            collection_index: 0,
-            scale: 48.0,
-            load_substitutions: true,
-        };
-        let cn_bold = Font::from_bytes(cn_bold_bytes.clone(), settings)
-            .unwrap_or_else(|_| display.clone());
-        let cn_reg =
-            Font::from_bytes(cn_reg_bytes, settings).unwrap_or_else(|_| cn_bold.clone());
+        let cn_bold = open_first_font(&[
+            r"C:\Windows\Fonts\msyhbd.ttc",
+            r"C:\Windows\Fonts\simhei.ttf",
+        ]);
+        let cn_reg = open_first_font(&[
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\simhei.ttf",
+        ]);
+        let display = open_first_font(&[
+            r"C:\Windows\Fonts\bahnschrift.ttf",
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            r"C:\Windows\Fonts\arialbd.ttf",
+        ]);
+        let mono = open_first_font(&[
+            r"C:\Windows\Fonts\consolab.ttf",
+            r"C:\Windows\Fonts\consola.ttf",
+        ]);
         Arc::new(Self {
             display,
             mono,
@@ -93,44 +224,67 @@ impl FontBank {
         })
     }
 
-    fn pick_font(&self, role: FontRole, ch: char) -> (&Font, u8) {
+    fn font_by_id(&self, fid: u8) -> (&FontData, bool) {
+        match fid {
+            0 => (&self.display, true),
+            1 => (&self.mono, false),
+            2 => (&self.cn_bold, false),
+            _ => (&self.cn_reg, false),
+        }
+    }
+
+    fn pick_font_id(&self, role: FontRole, ch: char) -> u8 {
+        let has = |fid: u8| {
+            let (fd, semibold) = self.font_by_id(fid);
+            !fd.is_empty() && parse_face(fd, semibold).and_then(|f| f.glyph_index(ch)).is_some()
+        };
         let is_ascii = ch.is_ascii();
         match role {
             FontRole::Display => {
-                if is_ascii && self.display.lookup_glyph_index(ch) != 0 {
-                    (&self.display, 0)
+                if is_ascii && has(0) {
+                    0
+                } else if has(2) {
+                    2
+                } else if has(3) {
+                    3
                 } else {
-                    (&self.cn_bold, 2)
+                    0
                 }
             }
             FontRole::Mono => {
-                if is_ascii && self.mono.lookup_glyph_index(ch) != 0 {
-                    (&self.mono, 1)
+                if is_ascii && has(1) {
+                    1
+                } else if has(2) {
+                    2
+                } else if has(3) {
+                    3
                 } else {
-                    (&self.cn_bold, 2)
+                    1
                 }
             }
             FontRole::Bold => {
-                if self.cn_bold.lookup_glyph_index(ch) != 0 {
-                    (&self.cn_bold, 2)
+                if has(2) {
+                    2
+                } else if has(0) {
+                    0
                 } else {
-                    (&self.display, 0)
+                    3
                 }
             }
             FontRole::Regular => {
-                if self.cn_reg.lookup_glyph_index(ch) != 0 {
-                    (&self.cn_reg, 3)
-                } else if self.cn_bold.lookup_glyph_index(ch) != 0 {
-                    (&self.cn_bold, 2)
+                if has(3) {
+                    3
+                } else if has(2) {
+                    2
                 } else {
-                    (&self.display, 0)
+                    0
                 }
             }
         }
     }
 
-    fn rasterize(&self, role: FontRole, ch: char, px: f32) -> (fontdue::Metrics, Vec<u8>) {
-        let (font, fid) = self.pick_font(role, ch);
+    fn rasterize(&self, role: FontRole, ch: char, px: f32) -> CachedGlyph {
+        let fid = self.pick_font_id(role, ch);
         let size_key = (px * 2.0).round() as u16;
         let key = (fid, size_key, ch);
         if let Ok(cache) = self.glyph_cache.lock() {
@@ -138,23 +292,107 @@ impl FontBank {
                 return hit.clone();
             }
         }
-        let res = font.rasterize(ch, px);
+        let (fd, semibold) = self.font_by_id(fid);
+        let glyph = (|| -> Option<CachedGlyph> {
+            let face = parse_face(fd, semibold)?;
+            let gid = face.glyph_index(ch)?;
+            let units = face.units_per_em() as f32;
+            if units <= 0.0 {
+                return None;
+            }
+            let scale = px / units;
+            let advance_width = face.glyph_hor_advance(gid).unwrap_or(0) as f32 * scale;
+            let mut ob = SkiaOutline(PathBuilder::new());
+            let Some(bbox) = face.outline_glyph(gid, &mut ob) else {
+                return Some(CachedGlyph {
+                    xmin: 0,
+                    ymin: 0,
+                    width: 0,
+                    height: 0,
+                    advance_width,
+                    bitmap: Vec::new(),
+                });
+            };
+            let Some(path) = ob.0.finish() else {
+                return Some(CachedGlyph {
+                    xmin: 0,
+                    ymin: 0,
+                    width: 0,
+                    height: 0,
+                    advance_width,
+                    bitmap: Vec::new(),
+                });
+            };
+            let x0 = (bbox.x_min as f32 * scale).floor() as i32 - 1;
+            let x1 = (bbox.x_max as f32 * scale).ceil() as i32 + 1;
+            let y_bot = (bbox.y_min as f32 * scale).floor() as i32 - 1;
+            let y_top = (bbox.y_max as f32 * scale).ceil() as i32 + 1;
+            let gw = (x1 - x0).max(0) as u32;
+            let gh = (y_top - y_bot).max(0) as u32;
+            if gw == 0 || gh == 0 || gw > 512 || gh > 512 {
+                return Some(CachedGlyph {
+                    xmin: 0,
+                    ymin: 0,
+                    width: 0,
+                    height: 0,
+                    advance_width,
+                    bitmap: Vec::new(),
+                });
+            }
+            let mut pm = Pixmap::new(gw, gh)?;
+            let mut paint = Paint::default();
+            paint.set_color(Color::WHITE);
+            paint.anti_alias = true;
+            let tf = Transform::from_row(scale, 0.0, 0.0, -scale, -x0 as f32, y_top as f32);
+            pm.fill_path(&path, &paint, FillRule::Winding, tf, None);
+            let mut bitmap = Vec::with_capacity((gw * gh) as usize);
+            for p in pm.data().chunks_exact(4) {
+                bitmap.push(p[3]);
+            }
+            Some(CachedGlyph {
+                xmin: x0,
+                ymin: y_bot,
+                width: gw as usize,
+                height: gh as usize,
+                advance_width,
+                bitmap,
+            })
+        })()
+        .unwrap_or(CachedGlyph {
+            xmin: 0,
+            ymin: 0,
+            width: 0,
+            height: 0,
+            advance_width: px * 0.5,
+            bitmap: Vec::new(),
+        });
+
         if let Ok(mut cache) = self.glyph_cache.lock() {
-            if cache.len() > 2500 {
+            if cache.len() > 800 {
                 cache.clear();
             }
-            cache.insert(key, res.clone());
+            cache.insert(key, glyph.clone());
         }
-        res
+        glyph
     }
 
     pub fn measure(&self, text: &str, size_1x: f32, role: FontRole) -> f32 {
         let px = size_1x * SS as f32;
         let mut width = 0.0f32;
         for ch in text.chars() {
-            let (font, _) = self.pick_font(role, ch);
-            let m = font.metrics(ch, px);
-            width += m.advance_width;
+            let fid = self.pick_font_id(role, ch);
+            let (fd, semibold) = self.font_by_id(fid);
+            if let Some(face) = parse_face(fd, semibold) {
+                if let Some(gid) = face.glyph_index(ch) {
+                    let units = face.units_per_em() as f32;
+                    if units > 0.0 {
+                        let scale = px / units;
+                        width += face.glyph_hor_advance(gid).unwrap_or(0) as f32 * scale;
+                        continue;
+                    }
+                }
+            }
+            width += px * 0.5;
         }
         width / SS as f32
     }
@@ -514,11 +752,11 @@ impl Canvas2x {
         let sa = color.3 as f32 / 255.0;
 
         for ch in text.chars() {
-            let (metrics, bitmap) = self.fonts.rasterize(role, ch, px);
-            let gx0 = (pen_x + metrics.xmin as f32).round() as i32;
-            let gy0 = (base_y - metrics.height as f32 - metrics.ymin as f32).round() as i32;
-            let gw = metrics.width as i32;
-            let gh = metrics.height as i32;
+            let g = self.fonts.rasterize(role, ch, px);
+            let gx0 = (pen_x + g.xmin as f32).round() as i32;
+            let gy0 = (base_y - g.height as f32 - g.ymin as f32).round() as i32;
+            let gw = g.width as i32;
+            let gh = g.height as i32;
             if gw > 0 && gh > 0 {
                 for row in 0..gh {
                     let dy = gy0 + row;
@@ -532,7 +770,7 @@ impl Canvas2x {
                         if dx < 0 || dx >= w_buf {
                             continue;
                         }
-                        let alpha = (bitmap[src_off + col as usize] as f32 / 255.0) * sa;
+                        let alpha = (g.bitmap[src_off + col as usize] as f32 / 255.0) * sa;
                         if alpha <= 0.002 {
                             continue;
                         }
@@ -549,7 +787,7 @@ impl Canvas2x {
                     }
                 }
             }
-            pen_x += metrics.advance_width;
+            pen_x += g.advance_width;
         }
     }
 

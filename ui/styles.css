@@ -602,8 +602,16 @@ input:checked + .pill-switch::after { transform: translateX(12px); background: #
   font-size: 11px;
   color: var(--text-2);
 }
+.status-msg {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-right: 14px;
+}
 .status-msg.err { color: var(--red); }
-.status-right { display: flex; align-items: center; gap: 12px; }
+.status-right { display: flex; align-items: center; gap: 12px; flex-shrink: 0; white-space: nowrap; }
 .dirty-badge { color: var(--cyan); font-weight: 600; }
 
 /* Scrollbars */

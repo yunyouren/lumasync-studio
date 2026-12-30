@@ -24,6 +24,7 @@ const $ = (id) => document.getElementById(id);
 function setStatus(msg, isError = false) {
   const el = $("statusMsg");
   el.textContent = msg;
+  el.title = msg;
   el.classList.toggle("err", !!isError);
 }
 
@@ -607,9 +608,14 @@ function wireEvents() {
       setStatus(`启动文件夹写入也受限：${err?.message || err}`, true);
     }
   };
-  $("openStartupFolderBtn").onclick = () => {
-    invoke("open_startup_folder");
+  $("prepareDragShortcutBtn").onclick = async () => {
     $("autostartModal").classList.add("hidden");
+    try {
+      const msg = await invoke("prepare_drag_shortcut");
+      setStatus(msg);
+    } catch (err) {
+      setStatus(String(err), true);
+    }
   };
 
   document.querySelectorAll("#fontPills .seg-btn").forEach((btn) => {
