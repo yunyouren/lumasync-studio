@@ -461,7 +461,7 @@ pub struct MediaSnapshot {
     pub start: f64,
     pub end: f64,
     pub captured_at: Instant,
-    pub cover: Option<RgbaImage>,
+    pub cover: Option<Arc<RgbaImage>>,
 }
 
 impl MediaSnapshot {
@@ -589,7 +589,7 @@ fn read_thumbnail_rgba(
 }
 
 #[cfg(windows)]
-fn query_smtc_once(last_cover: &mut (String, Option<RgbaImage>)) -> Option<MediaSnapshot> {
+fn query_smtc_once(last_cover: &mut (String, Option<Arc<RgbaImage>>)) -> Option<MediaSnapshot> {
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -638,11 +638,13 @@ fn query_smtc_once(last_cover: &mut (String, Option<RgbaImage>)) -> Option<Media
             continue;
         }
         best_rank = rank;
-        let cover_key = format!("{app}|{title}|{artist}");
+        let cover_key = format!("{app}|{title}|{artist}|{album}");
         let cover = if last_cover.0 == cover_key {
             last_cover.1.clone()
         } else {
-            let fetched = read_thumbnail_rgba(&props);
+            // Fit artwork once per track instead of cloning and resampling on every frame.
+            let fetched = read_thumbnail_rgba(&props).filter(|img| img.width() > 0 && img.height() > 0)
+                .map(|img| Arc::new(crate::canvas::Canvas2x::cover_image(&img, 224, 224)));
             last_cover.0 = cover_key;
             last_cover.1 = fetched.clone();
             fetched
@@ -688,7 +690,7 @@ impl MediaTelemetry {
                         windows::Win32::System::Com::COINIT_MULTITHREADED,
                     );
                 }
-                let mut last_cover: (String, Option<RgbaImage>) = (String::new(), None);
+                let mut last_cover: (String, Option<Arc<RgbaImage>>) = (String::new(), None);
                 while requests.recv().is_ok() {
                     #[cfg(windows)]
                     let snap = query_smtc_once(&mut last_cover);

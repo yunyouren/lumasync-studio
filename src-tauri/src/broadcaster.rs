@@ -97,8 +97,9 @@ enum ToastContent {
 
 impl Toast {
     fn new(content: ToastContent, duration: f64) -> Self {
+        let seconds = if duration.is_finite() { duration.clamp(1., 120.) } else { 1. };
         Self {
-            until: Instant::now() + Duration::from_secs_f64(duration.max(1.).min(120.)),
+            until: Instant::now() + Duration::from_secs_f64(seconds),
             content,
             rendered: false,
         }
@@ -281,6 +282,7 @@ fn run(
     let mut policy_due = Instant::now();
     let mut frame_due = Instant::now();
     let mut last_frame = None;
+    let mut wire = vec![0; crate::protocol::RGB565_BYTES];
     let mut theme = ScreenTheme::from_id(&player.settings.theme, &player.settings.wallpaper_path);
     let mut wake = Instant::now();
 
@@ -404,7 +406,8 @@ fn run(
             }
 
             let mut push = |canvas: Canvas2x| -> Result<(), String> {
-                let chunks = screen.push_rgb888(&canvas.to_rgb888())?;
+                canvas.write_rgb565(&mut wire);
+                let chunks = screen.push_rgb565_frame(&wire)?;
                 update(&|s| {
                     s.renders += 1;
                     s.updates += u64::from(chunks > 0);

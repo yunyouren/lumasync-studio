@@ -1,4 +1,4 @@
-//! 2× supersampled antialiased 428×140 canvas powered by `tiny-skia` + `fontdue`.
+//! 2× supersampled antialiased 428×140 canvas powered by `tiny-skia` + `ttf-parser`.
 
 use crate::protocol::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use crate::theme::{parse_hex_color, Rgba, ScreenTheme};
@@ -134,7 +134,6 @@ impl Drop for FontData {
     }
 }
 
-#[derive(Clone)]
 struct CachedGlyph {
     xmin: i32,
     ymin: i32,
@@ -177,7 +176,7 @@ pub struct FontBank {
     mono: FontData,
     cn_bold: FontData,
     cn_reg: FontData,
-    glyph_cache: Mutex<HashMap<(u8, u16, char), CachedGlyph>>,
+    glyph_cache: Mutex<HashMap<(u8, u16, char), Arc<CachedGlyph>>>,
 }
 
 fn open_first_font(candidates: &[&str]) -> FontData {
@@ -309,7 +308,7 @@ impl FontBank {
         result
     }
 
-    fn rasterize(&self, role: FontRole, ch: char, px: f32) -> CachedGlyph {
+    fn rasterize(&self, role: FontRole, ch: char, px: f32) -> Arc<CachedGlyph> {
         let fid = self.metric(role, ch).font;
         let size_key = (px * 2.0).round() as u16;
         let key = (fid, size_key, ch);
@@ -393,6 +392,7 @@ impl FontBank {
             bitmap: Vec::new(),
         });
 
+        let glyph = Arc::new(glyph);
         if let Ok(mut cache) = self.glyph_cache.lock() {
             if cache.len() > 800 {
                 cache.clear();
@@ -531,35 +531,39 @@ impl Canvas2x {
     }
 
     pub fn fill_theme_bg(&mut self, theme: &ScreenTheme) {
-        // The opaque background is identical across pages. Cache one per render thread.
+        // Cache the fully composited wallpaper as well as the gradient. Reuse
+        // the same file-change stamp as the frame planner.
+        struct Background {
+            colors: [Rgba; 3],
+            wallpaper: Option<(String, u8, Option<crate::gallery::Version>)>,
+            pixels: Pixmap,
+        }
         thread_local! {
-            static BACKGROUND: std::cell::RefCell<Option<([Rgba; 3], Pixmap)>> = const { std::cell::RefCell::new(None) };
+            static BACKGROUND: std::cell::RefCell<Option<Background>> = const { std::cell::RefCell::new(None) };
         }
         let colors = [theme.bg_tl, theme.bg_br, theme.bg_glow];
+        let wallpaper = theme.wallpaper_path.as_ref()
+            .map(|p| (p.clone(), theme.wallpaper_scrim, crate::gallery::version(Path::new(p))));
         let hit = BACKGROUND.with(|slot| {
-            if let Some((key, pixels)) = slot.borrow().as_ref() {
-                if *key == colors {
-                    self.pixmap.data_mut().copy_from_slice(pixels.data());
+            if let Some(bg) = slot.borrow().as_ref() {
+                if bg.colors == colors && bg.wallpaper == wallpaper {
+                    self.pixmap.data_mut().copy_from_slice(bg.pixels.data());
                     return true;
                 }
             }
             false
         });
-        if !hit {
-            self.fill_linear_gradient(theme.bg_tl, theme.bg_br);
-            self.fill_circle(408.0, 134.0, 135.0, theme.bg_glow);
-            BACKGROUND.with(|slot| *slot.borrow_mut() = Some((colors, self.pixmap.clone())));
+        if hit { return; }
+        self.fill_linear_gradient(theme.bg_tl, theme.bg_br);
+        self.fill_circle(408.0, 134.0, 135.0, theme.bg_glow);
+        if let Some((wp, scrim, Some(_))) = &wallpaper {
+            let Ok(img) = image::open(wp) else { return; };
+            self.blit_rgba_cover(&img.into_rgba8(), 0.0, 0.0, 428.0, 140.0, 0.0);
+            self.fill_rect(0.0, 0.0, 428.0, 140.0, Rgba(8, 10, 16, *scrim));
         }
-        // Optional wallpaper cover with dark frosted scrim
-        if let Some(ref wp) = theme.wallpaper_path {
-            if Path::new(wp).is_file() {
-                if let Ok(img) = image::open(wp) {
-                    let rgba = img.to_rgba8();
-                    self.blit_rgba_cover(&rgba, 0.0, 0.0, 428.0, 140.0, 0.0);
-                    self.fill_rect(0.0, 0.0, 428.0, 140.0, Rgba(8, 10, 16, theme.wallpaper_scrim));
-                }
-            }
-        }
+        BACKGROUND.with(|slot| *slot.borrow_mut() = Some(Background {
+            colors, wallpaper, pixels: self.pixmap.clone(),
+        }));
     }
 
     pub fn fill_linear_gradient(&mut self, c0: Rgba, c1: Rgba) {
@@ -861,6 +865,16 @@ impl Canvas2x {
         if sw == 0 || sh == 0 {
             return;
         }
+        if (sw, sh) == (dw, dh) {
+            self.blit_resized_rounded(img, x * SS as f32, y * SS as f32, r * SS as f32);
+            return;
+        }
+        let resized = Self::cover_image(img, dw, dh);
+        self.blit_resized_rounded(&resized, x * SS as f32, y * SS as f32, r * SS as f32);
+    }
+
+    pub fn cover_image(img: &RgbaImage, dw: u32, dh: u32) -> RgbaImage {
+        let (sw, sh) = img.dimensions();
         let target_ratio = dw as f32 / dh as f32;
         let src_ratio = sw as f32 / sh as f32;
         let cropped = if src_ratio > target_ratio {
@@ -872,8 +886,7 @@ impl Canvas2x {
             let off_y = (sh - new_h) / 2;
             image::imageops::crop_imm(img, 0, off_y, sw, new_h).to_image()
         };
-        let resized = image::imageops::resize(&cropped, dw, dh, FilterType::Triangle);
-        self.blit_resized_rounded(&resized, x * SS as f32, y * SS as f32, r * SS as f32);
+        image::imageops::resize(&cropped, dw, dh, FilterType::Triangle)
     }
 
     /// Blit an RGBA image fitted inside `(x, y, w, h)` (contain mode).
@@ -938,12 +951,16 @@ impl Canvas2x {
                     }
                 }
                 let si = ((py as u32 * rw + px as u32) * 4) as usize;
+                let di = ((dy * w_buf + dx) * 4) as usize;
+                if raw[si + 3] == 255 && mask == 1.0 {
+                    dst[di..di + 4].copy_from_slice(&raw[si..si + 4]);
+                    continue;
+                }
                 let a = (raw[si + 3] as f32 / 255.0) * mask;
                 if a <= 0.002 {
                     continue;
                 }
                 let inv = 1.0 - a;
-                let di = ((dy * w_buf + dx) * 4) as usize;
                 dst[di] = (raw[si] as f32 * a + dst[di] as f32 * inv).clamp(0.0, 255.0) as u8;
                 dst[di + 1] =
                     (raw[si + 1] as f32 * a + dst[di + 1] as f32 * inv).clamp(0.0, 255.0) as u8;
@@ -1073,6 +1090,24 @@ impl Canvas2x {
         out
     }
 
+    /// Identical 2× box filter and rounding as to_rgb888 followed by RGB565.
+    /// Fuse the two passes into the broadcast worker's reusable wire buffer.
+    pub fn write_rgb565(&self, out: &mut [u8]) {
+        debug_assert_eq!(out.len(), crate::protocol::RGB565_BYTES);
+        let stride = CW as usize * 4;
+        for (pair, line) in self.pixmap.data().chunks_exact(stride * 2)
+            .zip(out.chunks_exact_mut(SCREEN_WIDTH * 2)) {
+            let (top, bottom) = pair.split_at(stride);
+            for ((a, b), dst) in top.chunks_exact(8).zip(bottom.chunks_exact(8))
+                .zip(line.chunks_exact_mut(2)) {
+                let sum = |i: usize| a[i] as u16 + a[i+4] as u16 + b[i] as u16 + b[i+4] as u16 + 2;
+                // The first two shifted bits divide by four, the rest quantize to 5/6/5.
+                let pixel = ((sum(0) >> 5) << 11) | ((sum(1) >> 4) << 5) | (sum(2) >> 5);
+                dst.copy_from_slice(&pixel.to_be_bytes());
+            }
+        }
+    }
+
     /// Encode the 2× canvas (856×280) directly as PNG bytes for crisp WebView2 preview.
     pub fn to_png_bytes(&self) -> Vec<u8> {
         let mut rgba = Vec::with_capacity((CW * CH * 4) as usize);
@@ -1165,6 +1200,32 @@ pub fn render_notification_card(
 #[cfg(test)]
 mod metric_tests {
     use super::*;
+    #[test]
+    fn prefit_art_matches_original_cover_pixels() {
+        let fonts = FontBank::load();
+        let src = RgbaImage::from_fn(251, 197, |x,y| image::Rgba([x as u8, (x+y) as u8, y as u8,
+            if x % 3 == 0 { 255 } else { 122 }]));
+        let mut a = Canvas2x::new(fonts.clone());
+        let mut b = Canvas2x::new(fonts);
+        let fit = Canvas2x::cover_image(&src, 224, 224);
+        a.blit_rgba_cover(&src, 14., 14., 112., 112., 12.);
+        b.blit_rgba_cover(&fit, 14., 14., 112., 112., 12.);
+        assert!(a.pixmap.data() == b.pixmap.data());
+    }
+
+    #[test]
+    fn direct_rgb565_matches_reference_for_mixed_channels() {
+        let mut c = Canvas2x::new(FontBank::load());
+        let mut seed = 677u32;
+        for ch in c.pixmap.data_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *ch = (seed >> 24) as u8;
+        }
+        let mut actual = vec![0; crate::protocol::RGB565_BYTES];
+        c.write_rgb565(&mut actual);
+        assert!(actual == crate::protocol::encode_rgb_to_rgb565(&c.to_rgb888()));
+    }
+
     #[test]
     fn cached_and_uncached_widths_are_bit_identical() {
         let fonts = FontBank::load();

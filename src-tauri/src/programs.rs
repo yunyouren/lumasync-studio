@@ -1366,6 +1366,23 @@ mod tests {
     }
 
     #[test]
+    fn cached_wallpaper_and_scrim_match_uncached_drawing() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../demo_poster.png");
+        let t = ScreenTheme::from_id("wallpaper", path.to_str().unwrap());
+        let fonts = FontBank::load();
+        let mut original = Canvas2x::new(fonts.clone());
+        original.fill_linear_gradient(t.bg_tl, t.bg_br);
+        original.fill_circle(408.0, 134.0, 135.0, t.bg_glow);
+        original.blit_rgba_cover(&image::open(path).unwrap().into_rgba8(), 0., 0., 428., 140., 0.);
+        original.fill_rect(0., 0., 428., 140., Rgba(8, 10, 16, t.wallpaper_scrim));
+        for _ in 0..2 {
+            let mut actual = Canvas2x::new(fonts.clone());
+            actual.fill_theme_bg(&t);
+            assert!(actual.pixmap.data() == original.pixmap.data());
+        }
+    }
+
+    #[test]
     fn repeated_card_can_skip_only_identical_inputs() {
         let ctx = RenderContext::new("sans".into());
         let t = ScreenTheme::from_id("warm", "");
@@ -1389,7 +1406,10 @@ mod tests {
         page.settings.insert("title".into(), Value::String("edited".into()));
         assert!(ctx.frame_key(&page, &t) != key);
         page.program = "gallery".into();
+        let image = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../demo_poster.png");
+        page.settings.insert("path".into(), Value::String(image.display().to_string()));
         let first = ctx.prepare(&page, &t);
+        assert!(first.photo.as_ref().unwrap().image.is_ok());
         assert!(first.key.is_some() && first.key == ctx.prepare(&page, &t).key);
         assert!(first.due.saturating_duration_since(Instant::now()) > Duration::from_secs(1));
         for program in ["ticker", "focus_timer", "countdown"] {
@@ -1427,6 +1447,9 @@ mod tests {
             let canvas = ctx.render_page(&page, &theme);
             let rgb = canvas.to_rgb888();
             assert_eq!(rgb.len(), 428 * 140 * 3, "{}", schema.type_id);
+            let mut wire = vec![0; crate::protocol::RGB565_BYTES];
+            canvas.write_rgb565(&mut wire);
+            assert!(wire == crate::protocol::encode_rgb_to_rgb565(&rgb), "{}", schema.type_id);
         }
     }
 }

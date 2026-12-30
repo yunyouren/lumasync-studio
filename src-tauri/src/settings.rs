@@ -454,8 +454,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let dir = root.join("profiles");
         let mut s = AppSettings::default();
-        let mut p = Profile::default();
-        p.brightness = 53;
+        let mut p = Profile { brightness: 53, ..Profile::default() };
         let act = |s: &mut AppSettings, op, name, draft| {
             let current = s.last_profile.clone();
             change_profile(&root, s, &current, op, name, draft)

@@ -40,32 +40,48 @@ pub struct Response {
 
 /// Standard CRC-16/MODBUS (reflected poly 0xA001, init 0xFFFF).
 pub fn crc16_modbus(data: &[u8]) -> u16 {
-    let mut crc: u16 = 0xFFFF;
-    for &byte in data {
-        crc ^= byte as u16;
-        for _ in 0..8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xA001;
-            } else {
-                crc >>= 1;
+    // One byte lookup per serial payload byte. Build the standard table at compile time.
+    const TABLE: [u16; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut v = i as u16;
+            let mut n = 0;
+            while n < 8 {
+                v = if v & 1 != 0 { (v >> 1) ^ 0xA001 } else { v >> 1 };
+                n += 1;
             }
+            table[i] = v;
+            i += 1;
         }
-    }
-    crc
+        table
+    };
+    data.iter().fold(0xFFFF, |crc, &byte| {
+        (crc >> 8) ^ TABLE[((crc as u8) ^ byte) as usize]
+    })
 }
 
 pub fn build_frame(command: u8, payload: &[u8], tag: u8) -> Vec<u8> {
     let mut buf = Vec::with_capacity(9 + payload.len());
+    append_frame(&mut buf, command, tag, None, payload);
+    buf
+}
+
+// Image chunks have a one-byte prefix. Append directly to the bulk transfer so
+// each new chunk does not require a temporary payload and a second packet.
+fn append_frame(buf: &mut Vec<u8>, command: u8, tag: u8, index: Option<u8>, payload: &[u8]) {
+    let start = buf.len();
     buf.push(0xA5);
     buf.push(tag);
     buf.push(0x20);
     buf.push(0x00);
     buf.push(command);
-    buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    let size = payload.len() + usize::from(index.is_some());
+    buf.extend_from_slice(&(size as u16).to_le_bytes());
+    if let Some(i) = index { buf.push(i); }
     buf.extend_from_slice(payload);
-    let crc = crc16_modbus(&buf);
+    let crc = crc16_modbus(&buf[start..]);
     buf.extend_from_slice(&crc.to_le_bytes());
-    buf
 }
 
 /// Convert packed 428×140 RGB888 bytes into big-endian RGB565 bytes.
@@ -305,16 +321,19 @@ impl LumasyncScreen {
             return Ok(0);
         }
         let mut bulk = Vec::with_capacity(changed.len() * (CHUNK_BYTES + 10));
-        let mut payload = Vec::with_capacity(CHUNK_BYTES + 1);
         for &idx in &changed {
-            payload.clear();
-            payload.push(idx);
             let start = idx as usize * CHUNK_BYTES;
-            payload.extend_from_slice(&frame[start..start + CHUNK_BYTES]);
-            bulk.extend_from_slice(&build_frame(CMD_IMAGE_CHUNK, &payload, self.tag));
+            append_frame(&mut bulk, CMD_IMAGE_CHUNK, self.tag, Some(idx), &frame[start..start + CHUNK_BYTES]);
         }
         self.write_all(&bulk)?;
-        self.last_frame = Some(frame.to_vec());
+        if let Some(last) = &mut self.last_frame {
+            for &idx in &changed {
+                let start = idx as usize * CHUNK_BYTES;
+                last[start..start + CHUNK_BYTES].copy_from_slice(&frame[start..start + CHUNK_BYTES]);
+            }
+        } else {
+            self.last_frame = Some(frame.to_vec());
+        }
         Ok(changed.len())
     }
 
@@ -327,6 +346,30 @@ impl LumasyncScreen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_wire_packets_match_bitwise_reference() {
+        let mut actual = vec![];
+        let mut reference = vec![];
+        for i in 0..CHUNK_COUNT as u8 {
+            let data = (0..CHUNK_BYTES).map(|j| (j as u8).wrapping_add(i)).collect::<Vec<_>>();
+            append_frame(&mut actual, CMD_IMAGE_CHUNK, DEFAULT_TAG, Some(i), &data);
+            let mut packet = vec![0xa5, DEFAULT_TAG, 0x20, 0, CMD_IMAGE_CHUNK];
+            packet.extend_from_slice(&((CHUNK_BYTES + 1) as u16).to_le_bytes());
+            packet.push(i);
+            packet.extend_from_slice(&data);
+            let mut crc = 0xffffu16;
+            for &v in &packet {
+                crc ^= v as u16;
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xa001 } else { crc >> 1 };
+                }
+            }
+            packet.extend_from_slice(&crc.to_le_bytes());
+            reference.extend_from_slice(&packet);
+        }
+        assert!(actual == reference);
+    }
 
     #[test]
     fn handshake_frame_matches_hardware_capture() {
