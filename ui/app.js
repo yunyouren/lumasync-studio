@@ -433,7 +433,7 @@ async function tickPreview() {
     previewRevision = res.revision;
     $("ambientGlow").style.background = res.accent;
     $("previewMeta").textContent = `${pg.program} · 428×140 (2× 渲染)`;
-    state.previewTimer = setTimeout(tickPreview, Math.max(80, Math.min(res.refresh_ms, 1000)));
+    state.previewTimer = setTimeout(tickPreview, Math.max(1, Math.min(res.refresh_ms, 60000)));
   } catch (e) {
     if (request === previewRequest) state.previewTimer = setTimeout(tickPreview, 1000);
   }

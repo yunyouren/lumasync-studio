@@ -3,8 +3,10 @@
 mod autostart;
 mod broadcaster;
 mod canvas;
+mod gallery;
 mod instance;
 mod local_api;
+mod nvml;
 mod power_guard;
 mod programs;
 mod protocol;
@@ -415,20 +417,21 @@ fn get_bootstrap(state: tauri::State<'_, AppState>) -> BootstrapPayload {
 fn get_preview_frame(state: tauri::State<'_, AppState>, page: ProfilePage, revision: Option<u32>) -> PreviewPayload {
     let theme = state.current_theme();
     let mut cache = state.preview.lock().unwrap();
-    let key = state.ctx.frame_key(&page, &theme);
+    let plan = state.ctx.prepare(&page, &theme);
     let synced = revision == Some(cache.revision) && !cache.pixels.is_empty();
     let mut data_url = None;
-    if !synced || key.is_none() || cache.key != key {
-        let canvas = state.ctx.render_page(&page, &theme);
+    if !synced || plan.key.is_none() || cache.key != plan.key {
+        let canvas = state.ctx.render_prepared(&page, &theme, &plan);
         if !synced || cache.pixels != canvas.pixmap.data() {
             data_url = Some(format!("data:image/png;base64,{}", B64.encode(canvas.to_png_bytes())));
             cache.revision = cache.revision.wrapping_add(1);
             cache.pixels = canvas.pixmap.take();
         }
-        cache.key = key;
+        cache.key = plan.key;
     }
     let accent = theme::hex_of(theme.accent_primary);
-    let refresh_ms = (state.ctx.refresh_interval_for(&page.program) * 1000.0).clamp(35.0, 1500.0) as u64;
+    let refresh_ms = plan.due.saturating_duration_since(std::time::Instant::now())
+        .as_millis().clamp(1, 60_000) as u64;
     PreviewPayload {
         data_url,
         revision: cache.revision,

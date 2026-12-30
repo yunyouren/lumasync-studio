@@ -18,7 +18,7 @@ pub const SS: u32 = 2;
 pub const CW: u32 = (SCREEN_WIDTH as u32) * SS; // 856
 pub const CH: u32 = (SCREEN_HEIGHT as u32) * SS; // 280
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontRole {
     /// Clean geometric sans (Bahnschrift) with CJK fallback.
     Display,
@@ -164,7 +164,15 @@ impl OutlineBuilder for SkiaOutline {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Metric {
+    font: u8,
+    advance: u16,
+    units: u16,
+}
+
 pub struct FontBank {
+    metrics: Mutex<HashMap<(FontRole, char), Metric>>,
     display: FontData,
     mono: FontData,
     cn_bold: FontData,
@@ -220,6 +228,7 @@ impl FontBank {
             mono,
             cn_bold,
             cn_reg,
+            metrics: Mutex::new(HashMap::new()),
             glyph_cache: Mutex::new(HashMap::new()),
         })
     }
@@ -283,8 +292,25 @@ impl FontBank {
         }
     }
 
+    fn metric(&self, role: FontRole, ch: char) -> Metric {
+        let key = (role, ch);
+        if let Some(hit) = self.metrics.lock().unwrap().get(&key) {
+            return *hit;
+        }
+        let font = self.pick_font_id(role, ch);
+        let (data, semibold) = self.font_by_id(font);
+        let result = parse_face(data, semibold).and_then(|face| {
+            let gid = face.glyph_index(ch)?;
+            Some(Metric { font, advance: face.glyph_hor_advance(gid).unwrap_or(0), units: face.units_per_em() })
+        }).unwrap_or(Metric { font, advance: 0, units: 0 });
+        let mut cache = self.metrics.lock().unwrap();
+        if cache.len() >= 4096 { cache.clear(); }
+        cache.insert(key, result);
+        result
+    }
+
     fn rasterize(&self, role: FontRole, ch: char, px: f32) -> CachedGlyph {
-        let fid = self.pick_font_id(role, ch);
+        let fid = self.metric(role, ch).font;
         let size_key = (px * 2.0).round() as u16;
         let key = (fid, size_key, ch);
         if let Ok(cache) = self.glyph_cache.lock() {
@@ -380,19 +406,13 @@ impl FontBank {
         let px = size_1x * SS as f32;
         let mut width = 0.0f32;
         for ch in text.chars() {
-            let fid = self.pick_font_id(role, ch);
-            let (fd, semibold) = self.font_by_id(fid);
-            if let Some(face) = parse_face(fd, semibold) {
-                if let Some(gid) = face.glyph_index(ch) {
-                    let units = face.units_per_em() as f32;
-                    if units > 0.0 {
-                        let scale = px / units;
-                        width += face.glyph_hor_advance(gid).unwrap_or(0) as f32 * scale;
-                        continue;
-                    }
-                }
-            }
-            width += px * 0.5;
+            let metric = self.metric(role, ch);
+            width += if metric.units == 0 {
+                px * 0.5
+            } else {
+                // Preserve the original operation order, including fractional sizes.
+                metric.advance as f32 * (px / metric.units as f32)
+            };
         }
         width / SS as f32
     }
@@ -1141,4 +1161,31 @@ pub fn render_notification_card(
         }
     }
     c
+}
+#[cfg(test)]
+mod metric_tests {
+    use super::*;
+    #[test]
+    fn cached_and_uncached_widths_are_bit_identical() {
+        let fonts = FontBank::load();
+        let text = "WiFi 时钟 09:12:38 · -1.5°C\u{10ffff}";
+        for role in [FontRole::Display, FontRole::Bold, FontRole::Mono, FontRole::Regular] {
+            for size in [9.5, 12., 67.5, 91.] {
+                let px = size * SS as f32;
+                let mut expected = 0.;
+                for ch in text.chars() {
+                    let (fd, weight) = fonts.font_by_id(fonts.pick_font_id(role, ch));
+                    expected += parse_face(fd, weight).and_then(|face| {
+                        let gid = face.glyph_index(ch)?;
+                        let units = face.units_per_em() as f32;
+                        Some(face.glyph_hor_advance(gid).unwrap_or(0) as f32 * (px / units))
+                    }).unwrap_or(px * 0.5);
+                }
+                assert_eq!(fonts.measure(text, size, role), expected / SS as f32);
+            }
+        }
+        let count = fonts.metrics.lock().unwrap().len();
+        for _ in 0..10 { fonts.measure(text, 14., FontRole::Regular); }
+        assert_eq!(count, fonts.metrics.lock().unwrap().len());
+    }
 }

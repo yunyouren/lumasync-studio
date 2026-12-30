@@ -451,14 +451,14 @@ fn run(
                 let end = player.started + duration(player);
                 wake = wake.min(end);
                 if end.saturating_duration_since(Instant::now()) <= Duration::from_secs(2) {
-                    match player
-                        .pages()
-                        .nth((player.idx + 1) % count)
-                        .unwrap()
-                        .program
-                        .as_str()
-                    {
-                        "system_monitor" => ctx.system.request_sample(),
+                    let next = player.pages().nth((player.idx + 1) % count).unwrap();
+                    match next.program.as_str() {
+                        "system_monitor" => ctx.system.request_sample(
+                            next.settings
+                                .get("show_gpu")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true),
+                        ),
                         "now_playing" => ctx.media.request_sample(),
                         _ => {}
                     }
@@ -466,13 +466,12 @@ fn run(
             }
             if Instant::now() >= frame_due {
                 let pg = player.pages().nth(player.idx).unwrap();
-                let key = ctx.frame_key(pg, &theme);
-                if key.is_none() || last_frame != key {
-                    push(ctx.render_page(pg, &theme))?;
-                    last_frame = key;
+                let plan = ctx.prepare(pg, &theme);
+                if plan.key.is_none() || last_frame != plan.key {
+                    push(ctx.render_prepared(pg, &theme, &plan))?;
+                    last_frame = plan.key;
                 }
-                frame_due =
-                    Instant::now() + Duration::from_secs_f64(ctx.refresh_interval_for(&pg.program));
+                frame_due = plan.due;
             }
             wake = wake.min(frame_due);
             Ok(())

@@ -14,12 +14,13 @@ use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, S
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // ---------------------------------------------------------------------------
-// System telemetry (sysinfo + non-blocking nvidia-smi)
+// System telemetry (sysinfo + optional NVML with a compatibility fallback)
 // ---------------------------------------------------------------------------
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuSnapshot {
+    pub source: &'static str,
     pub name: String,
     pub util: f32,
     pub temp: f32,
@@ -27,7 +28,7 @@ pub struct GpuSnapshot {
     pub mem_total_mb: f32,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SystemSnapshot {
     pub cpu: f32,
     pub cpu_freq_mhz: f32,
@@ -43,12 +44,16 @@ pub struct SystemSnapshot {
 }
 
 pub struct SystemTelemetry {
-    demand: std::sync::mpsc::SyncSender<()>,
+    demand: std::sync::mpsc::SyncSender<bool>,
     data: Arc<Mutex<SystemSnapshot>>,
 }
 
 fn poll_nvidia_smi() -> Option<GpuSnapshot> {
-    let out = Command::new("nvidia-smi")
+    let smi = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)?
+        .join("System32").join("nvidia-smi.exe");
+    let out = Command::new(if smi.is_file() { smi } else {
+        std::path::PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"NVIDIA Corporation\NVSMI\nvidia-smi.exe")
+    })
         .args([
             "--query-gpu=name,utilization.gpu,temperature.gpu,memory.used,memory.total",
             "--format=csv,noheader,nounits",
@@ -67,6 +72,7 @@ fn poll_nvidia_smi() -> Option<GpuSnapshot> {
     }
     Some(GpuSnapshot {
         name: parts[0].to_string(),
+        source: "nvidia-smi",
         util: parts[1].parse().ok()?,
         temp: parts[2].parse().ok()?,
         mem_used_mb: parts[3].parse().ok()?,
@@ -95,9 +101,24 @@ impl SystemTelemetry {
                 let mut last_gpu_at = Instant::now() - Duration::from_secs(10);
                 let mut gpu_cache: Option<GpuSnapshot> = None;
                 let mut gpu_failures = 0u32;
-                let mut gpu_enabled = true;
-
-                while requests.recv().is_ok() {
+                let mut driver = None;
+                let mut retry_nvml = last_gpu_at;
+                loop {
+                    // Release the driver on long inactive periods (also lets a laptop GPU sleep).
+                    let gpu_requested: bool = if driver.is_some() {
+                        match requests.recv_timeout(Duration::from_secs(5)) {
+                            Ok(want) => want,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                driver = None;
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                    } else {
+                        let Ok(want) = requests.recv() else { break };
+                        want
+                    };
+                    if !gpu_requested { driver = None; }
                     sys.refresh_cpu_usage();
                     sys.refresh_cpu_frequency();
                     sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
@@ -149,17 +170,19 @@ impl SystemTelemetry {
                     }
                     last_net_at = Instant::now();
 
-                    if gpu_enabled && last_gpu_at.elapsed() >= Duration::from_secs(2) {
+                    let interval = if gpu_failures >= 3 { 60 } else { 2 };
+                    if gpu_requested && last_gpu_at.elapsed() >= Duration::from_secs(interval) {
                         last_gpu_at = Instant::now();
-                        if let Some(g) = poll_nvidia_smi() {
-                            gpu_cache = Some(g);
-                            gpu_failures = 0;
-                        } else {
-                            gpu_failures += 1;
-                            if gpu_failures >= 3 {
-                                gpu_enabled = false;
-                            }
+                        if driver.is_none() && last_gpu_at >= retry_nvml {
+                            driver = crate::nvml::Nvml::open();
                         }
+                        gpu_cache = driver.as_ref().and_then(crate::nvml::Nvml::read);
+                        if gpu_cache.is_none() {
+                            driver = None;
+                            retry_nvml = last_gpu_at + Duration::from_secs(60);
+                            gpu_cache = poll_nvidia_smi();
+                        }
+                        gpu_failures = if gpu_cache.is_some() { 0 } else { gpu_failures.saturating_add(1) };
                     }
 
                     if let Ok(mut snap) = data_bg.lock() {
@@ -182,12 +205,16 @@ impl SystemTelemetry {
         Arc::new(Self { demand, data })
     }
 
-    pub fn request_sample(&self) {
-        let _ = self.demand.try_send(());
+    pub fn request_sample(&self, gpu: bool) {
+        let _ = self.demand.try_send(gpu);
     }
 
-    pub fn snapshot(&self) -> SystemSnapshot {
-        self.request_sample();
+    pub fn gpu_source(&self) -> Option<&'static str> {
+        self.data.lock().ok()?.gpu.as_ref().map(|g| g.source)
+    }
+
+    pub fn snapshot(&self, gpu: bool) -> SystemSnapshot {
+        self.request_sample(gpu);
         self.data.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
@@ -330,6 +357,10 @@ impl WeatherTelemetry {
         Arc::new(Self {
             entries: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn is_fetching(&self, city: &str) -> bool {
+        self.entries.lock().is_ok_and(|m| m.get(city.trim()).is_some_and(|e| e.busy))
     }
 
     pub fn get(&self, city: &str) -> Option<WeatherData> {
@@ -765,6 +796,19 @@ impl MediaTelemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a local NVIDIA driver and GPU"]
+    fn compare_local_gpu_readers() {
+        let direct = crate::nvml::Nvml::open().unwrap().read().unwrap();
+        let fallback = poll_nvidia_smi().unwrap();
+        println!("GPU readers: {direct:?}, {fallback:?}");
+        assert_eq!(direct.name, fallback.name);
+        assert_eq!(direct.mem_total_mb, fallback.mem_total_mb);
+        assert!((0.0..=100.).contains(&direct.util));
+        assert!((direct.temp - fallback.temp).abs() < 10.);
+        assert!(direct.mem_used_mb <= direct.mem_total_mb);
+    }
 
     #[test]
     fn parse_lrc_basic() {

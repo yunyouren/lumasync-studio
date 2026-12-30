@@ -6,13 +6,12 @@ use crate::telemetry::{MediaTelemetry, SystemTelemetry, WeatherTelemetry};
 use crate::theme::{parse_hex_color, Rgba, ScreenTheme};
 use chrono::{Datelike, Local, NaiveDateTime, Timelike, Weekday};
 use image::RgbaImage;
-use image::AnimationDecoder;
+use crate::gallery;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::io::Write;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -397,7 +396,21 @@ pub struct FrameKey {
     program: String,
     settings: Map<String, Value>,
     theme: String,
+    system: Option<(NaiveDateTime, crate::telemetry::SystemSnapshot)>,
+    photo: Option<(u64, usize)>,
+    wallpaper: Option<(String, Option<gallery::Version>)>,
     clock: Option<(NaiveDateTime, String, Option<crate::telemetry::WeatherData>)>,
+}
+
+pub struct FramePlan {
+    pub key: Option<FrameKey>,
+    pub due: Instant,
+    photo: Option<gallery::Sample>,
+}
+
+fn next_tick(now: NaiveDateTime, seconds: bool) -> Duration {
+    let remaining = if seconds { 1 } else { 60 - now.second() };
+    Duration::from_secs(remaining as u64).saturating_sub(Duration::from_nanos(now.nanosecond() as u64))
 }
 
 pub struct RenderContext {
@@ -408,8 +421,7 @@ pub struct RenderContext {
     pub clock_font: Mutex<String>,
     pub started_at: Instant,
     focus_map: Mutex<HashMap<String, FocusState>>,
-    gallery_cache: Mutex<HashMap<String, (Vec<PathBuf>, HashMap<PathBuf, Vec<RgbaImage>>) >>,
-    gallery_scan_at: Mutex<HashMap<String, std::time::Instant>>,
+    gallery: Mutex<gallery::Gallery>,
     ext_manifests: Mutex<HashMap<String, ExternalPluginManifest>>,
     ext_cache: Arc<Mutex<HashMap<String, ExtEntry>>>,
 }
@@ -424,8 +436,7 @@ impl RenderContext {
             clock_font: Mutex::new(clock_font),
             started_at: Instant::now(),
             focus_map: Mutex::new(HashMap::new()),
-            gallery_cache: Mutex::new(HashMap::new()),
-            gallery_scan_at: Mutex::new(HashMap::new()),
+            gallery: Mutex::new(gallery::Gallery::default()),
             ext_manifests: Mutex::new(HashMap::new()),
             ext_cache: Arc::new(Mutex::new(HashMap::new())),
         });
@@ -517,39 +528,77 @@ impl RenderContext {
         }
     }
 
-    pub fn frame_key(&self, page: &ProfilePage, theme: &ScreenTheme) -> Option<FrameKey> {
-        if theme.wallpaper_path.is_some() { return None; }
-        let clock = match page.program.as_str() {
-            "custom_card" => None,
-            "now_playing" if self.media.is_empty() => None,
-            "clock_weather" => {
-                let mut now = Local::now().naive_local().with_nanosecond(0)?;
-                if !get_bool(&page.settings, "show_seconds", true) {
-                    now = now.with_second(0)?;
-                }
-                let city = get_str(&page.settings, "city", "南京栖霞");
-                Some((now, self.clock_font.lock().ok()?.clone(), self.weather.get(&city)))
+    pub fn prepare(&self, page: &ProfilePage, theme: &ScreenTheme) -> FramePlan {
+        let start = Instant::now();
+        let mut due = start + Duration::from_secs_f64(self.refresh_interval_for(&page.program).clamp(0.01, 86400.0));
+        let mut system = None;
+        let mut photo = None;
+        let mut clock = None;
+        let stable = match page.program.as_str() {
+            "gallery" => {
+                let path = get_str(&page.settings, "path", "demo_poster.png");
+                let interval = get_f64(&page.settings, "interval", 5.);
+                let sample = self.gallery.lock().unwrap().sample(&app_root().join(path), self.started_at, interval);
+                due = sample.due;
+                photo = Some(sample);
+                true
             }
-            _ => return None,
+            "system_monitor" => {
+                let time = Local::now().naive_local().with_nanosecond(0).unwrap();
+                let gpu = get_bool(&page.settings, "show_gpu", true);
+                system = Some((time, self.system.snapshot(gpu)));
+                true
+            }
+            "custom_card" => true,
+            "now_playing" => self.media.is_empty(),
+            "clock_weather" => {
+                let now = Local::now().naive_local();
+                let seconds = get_bool(&page.settings, "show_seconds", true);
+                due = start + next_tick(now, seconds);
+                let city = get_str(&page.settings, "city", "南京栖霞");
+                let data = self.weather.get(&city);
+                if self.weather.is_fetching(&city) {
+                    due = due.min(start + Duration::from_millis(500));
+                }
+                let mut visible = now.with_nanosecond(0).unwrap();
+                if !seconds { visible = visible.with_second(0).unwrap(); }
+                clock = Some((visible, self.clock_font.lock().unwrap().clone(), data));
+                true
+            }
+            _ => false,
         };
-        Some(FrameKey {
+        let key = stable.then(|| FrameKey {
             program: page.program.clone(),
             settings: page.settings.clone(),
             theme: theme.id.clone(),
+            wallpaper: theme.wallpaper_path.as_ref().map(|p| (p.clone(), gallery::version(p.as_ref()))),
+            system,
+            photo: photo.as_ref().map(|s| s.key),
             clock,
-        })
+        });
+        FramePlan { key, due, photo }
+    }
+
+    #[cfg(test)]
+    fn frame_key(&self, page: &ProfilePage, theme: &ScreenTheme) -> Option<FrameKey> {
+        self.prepare(page, theme).key
     }
 
     pub fn render_page(&self, page: &ProfilePage, theme: &ScreenTheme) -> Canvas2x {
+        let plan = self.prepare(page, theme);
+        self.render_prepared(page, theme, &plan)
+    }
+
+    pub fn render_prepared(&self, page: &ProfilePage, theme: &ScreenTheme, plan: &FramePlan) -> Canvas2x {
         match page.program.as_str() {
             "clock_weather" => self.render_clock_weather(&page.settings, theme),
-            "system_monitor" => self.render_system_monitor(&page.settings, theme),
+            "system_monitor" => self.render_system_monitor(&page.settings, theme, plan.key.as_ref().unwrap().system.as_ref().unwrap()),
             "now_playing" => self.render_now_playing(&page.settings, theme),
             "focus_timer" => self.render_focus(&page.id, &page.settings, theme),
             "countdown" => self.render_countdown(&page.settings, theme),
             "ticker" => self.render_ticker(&page.settings, theme),
             "custom_card" => self.render_custom_card(&page.settings, theme),
-            "gallery" => self.render_gallery(&page.settings, theme),
+            "gallery" => self.render_gallery(&page.settings, theme, plan.photo.as_ref().unwrap()),
             other => self.render_external(other, &page.id, &page.settings, theme),
         }
     }
@@ -649,12 +698,12 @@ impl RenderContext {
     }
 
     // ------------------------------------------------------------------ 2. System Monitor
-    fn render_system_monitor(&self, s: &Map<String, Value>, theme: &ScreenTheme) -> Canvas2x {
+    fn render_system_monitor(&self, s: &Map<String, Value>, theme: &ScreenTheme,
+                             (now, snap): &(NaiveDateTime, crate::telemetry::SystemSnapshot)) -> Canvas2x {
         let mut c = Canvas2x::new(Arc::clone(&self.fonts));
         c.fill_theme_bg(theme);
-        let snap = self.system.snapshot();
         let show_gpu = get_bool(s, "show_gpu", true);
-        let now = Local::now();
+
 
         c.draw_badge(14.0, 11.0, "SYSTEM MONITOR", theme.accent_primary, theme.badge_fg_dark);
         let ts = now.format("%H:%M:%S").to_string();
@@ -1111,111 +1160,18 @@ impl RenderContext {
     }
 
     // ------------------------------------------------------------------ 8. Gallery
-    fn render_gallery(&self, s: &Map<String, Value>, theme: &ScreenTheme) -> Canvas2x {
+    fn render_gallery(&self, s: &Map<String, Value>, theme: &ScreenTheme, sample: &gallery::Sample) -> Canvas2x {
+        let img = match &sample.image {
+            Ok(img) => img,
+            Err(reason) => return render_error_card(Arc::clone(&self.fonts), theme,
+                &get_str(s, "path", "demo_poster.png"), reason),
+        };
         let mut c = Canvas2x::new(Arc::clone(&self.fonts));
         c.fill_theme_bg(theme);
-        let raw_path = get_str(s, "path", "demo_poster.png");
-        let interval = get_f64(s, "interval", 5.0).max(1.0);
-        let fit = get_str(s, "fit", "cover");
-
-        let p = {
-            let candidate = PathBuf::from(&raw_path);
-            if candidate.is_absolute() {
-                candidate
-            } else {
-                app_root().join(candidate)
-            }
-        };
-
-        let chosen_img: Option<RgbaImage> = (|| {
-            let mut cache = self.gallery_cache.lock().ok()?;
-            let key = p.to_string_lossy().to_string();
-            let entry = cache.entry(key.clone()).or_insert_with(|| {
-                let mut files = Vec::new();
-                if p.is_file() {
-                    files.push(p.clone());
-                } else if p.is_dir() {
-                    if let Ok(rd) = std::fs::read_dir(&p) {
-                        for e in rd.flatten() {
-                            let fp = e.path();
-                            if let Some(ext) = fp.extension().and_then(|x| x.to_str()) {
-                                if ["png", "jpg", "jpeg", "webp", "bmp", "gif"]
-                                    .contains(&ext.to_ascii_lowercase().as_str())
-                                {
-                                    files.push(fp);
-                                }
-                            }
-                        }
-                    }
-                    files.sort();
-                }
-                (files, HashMap::new())
-            });
-            let should_scan = self.gallery_scan_at.lock().ok().map(|mut scans| {
-                let due = scans.get(&key).map(|t| t.elapsed() >= std::time::Duration::from_secs(2)).unwrap_or(true);
-                if due { scans.insert(key.clone(), std::time::Instant::now()); }
-                due
-            }).unwrap_or(false);
-            if should_scan {
-                let mut refreshed = if p.is_file() {
-                    vec![p.clone()]
-                } else if p.is_dir() {
-                    std::fs::read_dir(&p).ok().into_iter().flatten().flatten()
-                        .map(|e| e.path())
-                        .filter(|fp| fp.extension().and_then(|x| x.to_str())
-                            .map(|ext| ["png", "jpg", "jpeg", "webp", "bmp", "gif"].contains(&ext.to_ascii_lowercase().as_str()))
-                            .unwrap_or(false))
-                        .collect::<Vec<_>>()
-                } else { Vec::new() };
-                refreshed.sort();
-                if refreshed != entry.0 {
-                    entry.0 = refreshed;
-                    entry.1.clear();
-                }
-            }
-            if entry.0.is_empty() {
-                return None;
-            }
-            let idx = ((self.started_at.elapsed().as_secs_f64() / interval) as usize) % entry.0.len();
-            let target = entry.0[idx].clone();
-            if let Some(img) = entry.1.get(&target) {
-                let frame_idx = if img.len() > 1 {
-                    ((self.started_at.elapsed().as_secs_f64() * 10.0) as usize) % img.len()
-                } else {
-                    0
-                };
-                return img.get(frame_idx).cloned();
-            }
-            let loaded = if target.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("gif")).unwrap_or(false) {
-                let file = std::fs::File::open(&target).ok()?;
-                let frames = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file)).ok()?.into_frames().collect_frames().ok()?;
-                frames.into_iter().map(|f| f.into_buffer()).collect::<Vec<_>>()
-            } else {
-                vec![image::open(&target).ok()?.to_rgba8()]
-            };
-            let frame_idx = if loaded.len() > 1 {
-                ((self.started_at.elapsed().as_secs_f64() * 10.0) as usize) % loaded.len()
-            } else { 0 };
-            let selected = loaded.get(frame_idx)?.clone();
-            if entry.1.len() < 16 {
-                entry.1.insert(target, loaded);
-            }
-            Some(selected)
-        })();
-
-        if let Some(ref img) = chosen_img {
-            if fit == "contain" {
-                c.blit_rgba_contain(img, 0.0, 0.0, 428.0, 140.0, 0.0);
-            } else {
-                c.blit_rgba_cover(img, 0.0, 0.0, 428.0, 140.0, 0.0);
-            }
+        if get_str(s, "fit", "cover") == "contain" {
+            c.blit_rgba_contain(img, 0.0, 0.0, 428.0, 140.0, 0.0);
         } else {
-            return render_error_card(
-                Arc::clone(&self.fonts),
-                theme,
-                &format!("找不到可用图片：{raw_path}"),
-                "相册路径无效",
-            );
+            c.blit_rgba_cover(img, 0.0, 0.0, 428.0, 140.0, 0.0);
         }
         c
     }
@@ -1418,10 +1374,23 @@ mod tests {
         assert!(ctx.frame_key(&page, &ScreenTheme::from_id("industrial", "")) != key);
         page.settings.insert("title".into(), Value::String("edited".into()));
         assert!(ctx.frame_key(&page, &t) != key);
-        for program in ["ticker", "gallery", "focus_timer", "system_monitor", "countdown"] {
+        page.program = "gallery".into();
+        let first = ctx.prepare(&page, &t);
+        assert!(first.key.is_some() && first.key == ctx.prepare(&page, &t).key);
+        assert!(first.due.saturating_duration_since(Instant::now()) > Duration::from_secs(1));
+        for program in ["ticker", "focus_timer", "countdown"] {
             page.program = program.into();
             assert!(ctx.frame_key(&page, &t).is_none());
         }
+    }
+
+    #[test]
+    fn clock_wakes_at_visible_boundaries() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026,12,31).unwrap()
+            .and_hms_milli_opt(23,59,57,892).unwrap();
+        assert_eq!(next_tick(now, true), Duration::from_millis(108));
+        assert_eq!(next_tick(now, false), Duration::from_millis(2108));
+        assert_eq!(next_tick(now.with_second(0).unwrap().with_nanosecond(0).unwrap(), false), Duration::from_secs(60));
     }
 
     #[test]
