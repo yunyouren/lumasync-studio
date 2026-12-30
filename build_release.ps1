@@ -48,8 +48,14 @@ try {
         $src = Join-Path $RepoDir $dir
         $dst = Join-Path $ReleaseDir $dir
         if (Test-Path $src) {
-            if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
-            Copy-Item $src $dst -Recurse -Force
+            if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Path $dst | Out-Null }
+            # Preserve user profiles and plugins in an existing portable installation.
+            Get-ChildItem $src -Force | ForEach-Object {
+                $destination = Join-Path $dst $_.Name
+                if (-not (Test-Path $destination)) {
+                    Copy-Item $_.FullName $destination -Recurse -Force
+                }
+            }
         }
     }
     foreach ($file in @("demo_poster.png", "README.md")) {

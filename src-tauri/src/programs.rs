@@ -264,7 +264,7 @@ pub fn builtin_schemas() -> Vec<ProgramSchema> {
             version: "3.0".into(),
             author: "Lumasync Studio".into(),
             description: "支持单张图片或整个文件夹自动轮播（PNG/JPG/WebP/GIF/BMP），可选 contain/cover 适配。".into(),
-            refresh_interval: 0.5,
+            refresh_interval: 0.1,
             fields: vec![
                 field("path", "图片或文件夹路径", "path", Value::String("demo_poster.png".into()), "相对路径基于软件根目录"),
                 FieldDef {
@@ -400,6 +400,7 @@ pub struct RenderContext {
     pub started_at: Instant,
     focus_map: Mutex<HashMap<String, FocusState>>,
     gallery_cache: Mutex<HashMap<String, (Vec<PathBuf>, HashMap<PathBuf, Vec<RgbaImage>>) >>,
+    gallery_scan_at: Mutex<HashMap<String, std::time::Instant>>,
     ext_manifests: Mutex<HashMap<String, ExternalPluginManifest>>,
     ext_cache: Arc<Mutex<HashMap<String, ExtEntry>>>,
 }
@@ -415,6 +416,7 @@ impl RenderContext {
             started_at: Instant::now(),
             focus_map: Mutex::new(HashMap::new()),
             gallery_cache: Mutex::new(HashMap::new()),
+            gallery_scan_at: Mutex::new(HashMap::new()),
             ext_manifests: Mutex::new(HashMap::new()),
             ext_cache: Arc::new(Mutex::new(HashMap::new())),
         });
@@ -1095,26 +1097,7 @@ impl RenderContext {
         let chosen_img: Option<RgbaImage> = (|| {
             let mut cache = self.gallery_cache.lock().ok()?;
             let key = p.to_string_lossy().to_string();
-            let current_files = if p.is_file() {
-                vec![p.clone()]
-            } else if p.is_dir() {
-                std::fs::read_dir(&p)
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|fp| {
-                        fp.extension()
-                            .and_then(|x| x.to_str())
-                            .map(|ext| ["png", "jpg", "jpeg", "webp", "bmp", "gif"].contains(&ext.to_ascii_lowercase().as_str()))
-                            .unwrap_or(false)
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            let entry = cache.entry(key).or_insert_with(|| {
+            let entry = cache.entry(key.clone()).or_insert_with(|| {
                 let mut files = Vec::new();
                 if p.is_file() {
                     files.push(p.clone());
@@ -1135,11 +1118,27 @@ impl RenderContext {
                 }
                 (files, HashMap::new())
             });
-            let mut refreshed = current_files;
-            refreshed.sort();
-            if !refreshed.is_empty() && refreshed != entry.0 {
-                entry.0 = refreshed;
-                entry.1.clear();
+            let should_scan = self.gallery_scan_at.lock().ok().map(|mut scans| {
+                let due = scans.get(&key).map(|t| t.elapsed() >= std::time::Duration::from_secs(2)).unwrap_or(true);
+                if due { scans.insert(key.clone(), std::time::Instant::now()); }
+                due
+            }).unwrap_or(false);
+            if should_scan {
+                let mut refreshed = if p.is_file() {
+                    vec![p.clone()]
+                } else if p.is_dir() {
+                    std::fs::read_dir(&p).ok().into_iter().flatten().flatten()
+                        .map(|e| e.path())
+                        .filter(|fp| fp.extension().and_then(|x| x.to_str())
+                            .map(|ext| ["png", "jpg", "jpeg", "webp", "bmp", "gif"].contains(&ext.to_ascii_lowercase().as_str()))
+                            .unwrap_or(false))
+                        .collect::<Vec<_>>()
+                } else { Vec::new() };
+                refreshed.sort();
+                if refreshed != entry.0 {
+                    entry.0 = refreshed;
+                    entry.1.clear();
+                }
             }
             if entry.0.is_empty() {
                 return None;

@@ -770,16 +770,19 @@ fn load_tray_icon() -> TauriImage<'static> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--selftest") {
+        std::process::exit(run_selftest());
+    }
     let _single_instance = match acquire_single_instance() {
         Some(handle) => handle,
         None => {
+            #[cfg(windows)]
+            show_error_dialog("Lumasync Studio 已运行", "程序已在系统托盘中运行，请从托盘菜单选择「显示主窗口」。");
+            #[cfg(not(windows))]
             eprintln!("Lumasync Studio 已在运行");
             return;
         }
     };
-    if args.iter().any(|a| a == "--selftest") {
-        std::process::exit(run_selftest());
-    }
     let start_minimized = args.iter().any(|a| a == "--minimized");
     let autostart_broadcast = args.iter().any(|a| a == "--autostart-broadcast");
     let profile_arg = args

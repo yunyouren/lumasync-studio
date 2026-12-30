@@ -968,7 +968,7 @@ impl Canvas2x {
                         cx + dx * scale,
                         cy + 15.0 * scale,
                         2.2 * scale,
-                        Rgba::rgb(228, 244, 255),
+                        if light { Rgba::rgb(68, 98, 120) } else { Rgba::rgb(228, 244, 255) },
                     );
                 }
             }
