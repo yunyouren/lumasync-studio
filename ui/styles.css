@@ -761,3 +761,21 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
   .brand-text h1 { max-width: 84px; white-space: normal; }
   .conn-chip { width: 140px; }
 }
+
+.diag-open {
+  padding: 3px 7px;
+  background: none;
+  color: var(--cyan);
+  border: 0;
+  border-radius: 4px;
+  font: inherit;
+  cursor: pointer;
+}
+.diag-open:hover { background: var(--cyan-soft); }
+#diagnosticsTime { margin-top: 4px; color: var(--text-2); }
+#diagRows { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 11px 24px; }
+#diagRows dd, #diagError { color: var(--text); user-select: text; }
+#diagRows .ok { color: var(--green); }
+#diagRows .warn, #diagError.warn { color: #ffbb82; }
+.diag-result { padding: 12px; border-radius: 9px; background: var(--surface-2); }
+.diag-result h4 { font-size: 12px; margin-bottom: 4px; font-weight: normal; }

@@ -199,7 +199,8 @@
       <div id="statusMsg" class="status-msg">就绪</div>
       <div class="status-right">
         <span id="dirtyBadge" class="dirty-badge hidden">● 未保存更改</span>
-        <span id="statsText" class="mono-meta">Rust v3.0 · API :18428</span>
+        <span id="statsText" class="mono-meta"></span>
+        <button class="diag-open" id="diagnoseBtn" type="button">启动诊断</button>
       </div>
     </footer>
   </div>
@@ -314,6 +315,27 @@
       </div>
     </div>
   </div>
+
+  <dialog class="modal studio-dialog" id="diagnosticsDialog" aria-labelledby="diagnosticsTitle">
+    <div class="modal-head">
+      <div>
+        <h3 id="diagnosticsTitle">启动诊断</h3>
+        <p id="diagnosticsTime"></p>
+      </div>
+      <button type="button" class="btn btn-ghost btn-icon" data-dismiss aria-label="关闭">✕</button>
+    </div>
+    <div class="dialog-body">
+      <dl id="diagRows"></dl>
+      <div class="diag-result">
+        <h4>最近一次异常</h4>
+        <p id="diagError"></p>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" id="refreshDiag" class="btn btn-ghost">重新检查</button>
+      <button type="button" class="btn btn-cyan" data-dismiss>完成</button>
+    </div>
+  </dialog>
 
   <dialog class="modal modal-sm studio-dialog" id="profileDialog" aria-labelledby="profileTitle">
     <form id="profileForm">

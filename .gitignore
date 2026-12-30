@@ -5,3 +5,6 @@ studio_settings.json
 studio_selftest.json
 *.tmp
 *.log
+*.log.1
+studio_window.json
+profiles/.trash/

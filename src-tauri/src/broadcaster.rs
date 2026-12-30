@@ -376,7 +376,7 @@ fn run(
                         frame_due = Instant::now();
                     }
                     if initial {
-                        crate::log_startup_error(&format!("小屏已连接：{}", screen.port_name));
+                        crate::diagnostics::log(&format!("小屏已连接：{}", screen.port_name), false);
                         retry = Duration::from_secs(1);
                     }
                     brightness = Some(effective);

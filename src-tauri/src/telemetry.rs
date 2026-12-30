@@ -264,7 +264,7 @@ fn weather_cache_path(city: &str) -> std::path::PathBuf {
 fn fetch_weather_http(city: &str) -> Result<WeatherData, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(7))
-        .user_agent("LumasyncStudio/3.0")
+        .user_agent(concat!("LumasyncStudio/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -376,6 +376,11 @@ impl WeatherTelemetry {
         let mut should_fetch = false;
         let result = {
             let mut map = self.entries.lock().ok()?;
+            if !map.contains_key(&key) && map.len() >= 32 {
+                let oldest = map.iter().filter(|(_, v)| !v.busy)
+                    .min_by_key(|(_, v)| v.last_attempt).map(|(k, _)| k.clone())?;
+                map.remove(&oldest);
+            }
             let entry = map.entry(key.clone()).or_insert_with(|| {
                 let path = weather_cache_path(&key);
                 let cached = std::fs::read_to_string(&path)
@@ -419,7 +424,7 @@ impl WeatherTelemetry {
                             data: data.clone(),
                         };
                         if let Ok(j) = serde_json::to_string(&payload) {
-                            let _ = std::fs::write(&path, j);
+                            if std::fs::write(&path, j).is_ok() { crate::diagnostics::trim_weather(&cache_dir()); }
                         }
                         if let Ok(mut map) = entries_bg.lock() {
                             if let Some(e) = map.get_mut(&city_bg) {
@@ -729,7 +734,7 @@ impl MediaTelemetry {
                     .get(&key)
                     .map(|t| t.elapsed() < Duration::from_secs(60))
                     .unwrap_or(false);
-                if !failed_recently && !lc.inflight.contains(&key) {
+                if !failed_recently && lc.inflight.len() < 4 && !lc.inflight.contains(&key) {
                     lc.inflight.insert(key.clone());
                     spawn = true;
                 }
@@ -747,7 +752,7 @@ impl MediaTelemetry {
                     let parsed = (|| -> Option<Vec<(f64, String)>> {
                         let client = reqwest::blocking::Client::builder()
                             .timeout(Duration::from_secs(6))
-                            .user_agent("LumasyncStudio/3.0")
+                            .user_agent(concat!("LumasyncStudio/", env!("CARGO_PKG_VERSION")))
                             .build()
                             .ok()?;
                         let list: Vec<serde_json::Value> = client
@@ -779,9 +784,14 @@ impl MediaTelemetry {
                         lc.inflight.remove(&key_bg);
                         match parsed {
                             Some(lines) => {
+                                if lc.map.len() >= 64 {
+                                    if let Some(old) = lc.map.keys().next().cloned() { lc.map.remove(&old); }
+                                }
                                 lc.map.insert(key_bg, Some(lines));
                             }
                             None => {
+                                lc.failed.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+                                if lc.failed.len() >= 64 { lc.failed.clear(); }
                                 lc.failed.insert(key_bg, Instant::now());
                             }
                         }

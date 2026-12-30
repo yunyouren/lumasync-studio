@@ -3,10 +3,12 @@
 mod autostart;
 mod broadcaster;
 mod canvas;
+mod diagnostics;
 mod gallery;
 mod instance;
 mod local_api;
 mod nvml;
+mod placement;
 mod power_guard;
 mod programs;
 mod protocol;
@@ -40,6 +42,22 @@ struct PreviewCache {
     revision: u32,
     key: Option<programs::FrameKey>,
     pixels: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct PlaybackMenu {
+    toggle: MenuItem<tauri::Wry>,
+    next: MenuItem<tauri::Wry>,
+    lock: MenuItem<tauri::Wry>,
+}
+
+impl PlaybackMenu {
+    fn refresh(&self, running: bool, locked: bool) {
+        let _ = self.toggle.set_text(if running { "停止轮播" } else { "开始轮播" });
+        let _ = self.lock.set_text(if locked && running { "解锁当前页" } else { "锁定当前页" });
+        let _ = self.lock.set_enabled(running);
+        let _ = self.next.set_enabled(running);
+    }
 }
 
 struct AppState {
@@ -97,7 +115,8 @@ impl AppState {
     }
 
     fn stop_broadcast_inner(&self) {
-        let handle = self.broadcast.lock().unwrap().take();
+        let mut guard = self.broadcast.lock().unwrap();
+        let handle = guard.take();
         if let Some(h) = handle {
             h.stop();
         }
@@ -172,60 +191,26 @@ impl AppState {
                     }
                 }
             }
-            ApiCommand::Broadcast(action) => match action.as_str() {
-                "start" => {
-                    let mut g = bcast.lock().unwrap();
-                    if g.is_none() {
+            ApiCommand::Broadcast(action) => {
+                let mut g = bcast.lock().unwrap();
+                match (action.as_str(), g.is_some()) {
+                    ("start" | "toggle", false) => {
                         let p = profile_ref.lock().unwrap().clone();
                         let st = settings_ref.lock().unwrap().clone();
-                        let port = if st.port.trim().is_empty() {
-                            None
-                        } else {
-                            Some(st.port.clone())
-                        };
                         *g = Some(spawn_broadcaster(
-                            p,
-                            st,
-                            Arc::clone(&ctx_ref),
-                            port,
-                            Arc::clone(&bstatus),
-                            changed.clone(),
+                            p, st, ctx_ref.clone(), None, bstatus.clone(), changed.clone(),
                         ));
                     }
-                }
-                "stop" => {
-                    let h = bcast.lock().unwrap().take();
-                    if let Some(handle) = h {
-                        handle.stop();
+                    ("stop" | "toggle", true) => {
+                        if let Some(h) = g.take() { h.stop(); }
                     }
+                    _ => {}
                 }
-                "toggle" => {
-                    let h = bcast.lock().unwrap().take();
-                    if let Some(handle) = h {
-                        handle.stop();
-                    } else {
-                        let p = profile_ref.lock().unwrap().clone();
-                        let st = settings_ref.lock().unwrap().clone();
-                        let port = if st.port.trim().is_empty() {
-                            None
-                        } else {
-                            Some(st.port.clone())
-                        };
-                        *bcast.lock().unwrap() = Some(spawn_broadcaster(
-                            p,
-                            st,
-                            Arc::clone(&ctx_ref),
-                            port,
-                            Arc::clone(&bstatus),
-                            changed.clone(),
-                        ));
-                    }
-                }
-                _ => {}
-            },
+            }
         };
-        if let Ok(srv) = start_api_server(s.local_api_port, Arc::clone(&self.broadcast_status), on_cmd) {
-            *self.api_server.lock().unwrap() = Some(srv);
+        match start_api_server(s.local_api_port, Arc::clone(&self.broadcast_status), on_cmd) {
+            Ok(srv) => *self.api_server.lock().unwrap() = Some(srv),
+            Err(e) => log_startup_error(&format!("本地 API 启动失败：{e}")),
         }
     }
 }
@@ -243,6 +228,8 @@ struct BootstrapPayload {
     status: BroadcastStatus,
     api_port: Option<u16>,
     app_root: String,
+    version: &'static str,
+    build: &'static str,
 }
 
 #[derive(Serialize)]
@@ -282,12 +269,7 @@ fn webview_data_dir() -> std::path::PathBuf {
 }
 
 fn log_startup_error(msg: &str) {
-    let path = app_root().join("studio_startup.log");
-    let line = format!("[{}] {msg}\n", chrono::Local::now().to_rfc3339());
-    use std::io::Write;
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = file.write_all(line.as_bytes());
-    }
+    diagnostics::log(msg, true);
 }
 
 #[cfg(windows)]
@@ -366,9 +348,10 @@ fn request_user_quit(app: &AppHandle) {
 fn quit_studio(app: AppHandle) {
     let st = app.state::<AppState>();
     if st.quit_requested.swap(true, Ordering::SeqCst) { return; }
-    st.stop_broadcast_inner();
+    placement::save(&app);
     let api = st.api_server.lock().unwrap().take();
     if let Some(srv) = api { srv.stop(); }
+    st.stop_broadcast_inner();
     app.exit(0);
 }
 
@@ -392,11 +375,12 @@ fn show_or_create_main_window(app: &AppHandle) -> Result<(), String> {
         .inner_size(1380.0, 840.0)
         .min_inner_size(1120.0, 700.0)
         .center()
-        .visible(true);
+        .visible(false);
     match builder.build() {
         Ok(win) => {
             #[cfg(windows)]
             apply_dark_titlebar(&win);
+            placement::restore(&win);
             let _ = win.show();
             let _ = win.set_focus();
             Ok(())
@@ -413,6 +397,11 @@ fn show_or_create_main_window(app: &AppHandle) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 // Tauri IPC commands
 // ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_diagnostics(app: AppHandle) -> Value {
+    diagnostics::report(Some(&app), true)
+}
 
 #[tauri::command]
 fn get_bootstrap(state: tauri::State<'_, AppState>) -> BootstrapPayload {
@@ -433,6 +422,8 @@ fn get_bootstrap(state: tauri::State<'_, AppState>) -> BootstrapPayload {
         status: bstatus,
         api_port,
         app_root: app_root().to_string_lossy().to_string(),
+        version: diagnostics::VERSION,
+        build: diagnostics::BUILD,
     }
 }
 
@@ -592,9 +583,6 @@ fn nav_page(state: tauri::State<'_, AppState>, direction: String) {
 fn set_page_lock(state: tauri::State<'_, AppState>, locked: bool) {
     if let Some(ref h) = *state.broadcast.lock().unwrap() {
         h.send(BroadcastCmd::SetLock(locked));
-    }
-    if let Ok(mut g) = state.broadcast_status.lock() {
-        g.locked = locked;
     }
 }
 
@@ -830,7 +818,8 @@ fn run_selftest() -> i32 {
     let report = json!({
         "ok": ok,
         "engine": "rust-tauri-v2",
-        "version": "3.0.0",
+        "version": diagnostics::VERSION,
+        "build": diagnostics::BUILD,
         "root": app_root().to_string_lossy(),
         "program_count": checks.len(),
         "profiles": list_profile_stems(),
@@ -842,7 +831,7 @@ fn run_selftest() -> i32 {
         "time": chrono::Local::now().to_rfc3339()
     });
     let out_path = app_root().join("studio_selftest.json");
-    let _ = std::fs::write(out_path, serde_json::to_string_pretty(&report).unwrap());
+    if std::fs::write(out_path, serde_json::to_string_pretty(&report).unwrap()).is_err() { return 2; }
     if ok { 0 } else { 1 }
 }
 
@@ -887,7 +876,9 @@ fn main() {
         }
     };
     let autostart_broadcast = args.iter().any(|a| a == "--autostart-broadcast");
-    log_startup_error(&format!("启动：托盘={start_minimized} 自动轮播={autostart_broadcast}"));
+    diagnostics::trim_weather(&settings::cache_dir());
+    diagnostics::log(&format!("启动 v{} #{}，托盘={start_minimized} 自动轮播={autostart_broadcast}",
+        diagnostics::VERSION, diagnostics::BUILD), false);
     let profile_arg = args
         .windows(2)
         .find(|w| w[0] == "--profile")
@@ -895,7 +886,7 @@ fn main() {
 
     let mut loaded_settings = AppSettings::load_from(&settings_path());
     let requested = profile_arg.unwrap_or_else(|| loaded_settings.last_profile.clone());
-    let (initial_stem, initial_profile) = match Profile::load(&requested) {
+    let (initial_stem, mut initial_profile) = match Profile::load(&requested) {
         Ok(p) => (requested, p),
         Err(e) => {
             log_startup_error(&format!("读取上次方案失败，已尝试使用其他可用方案：{e}"));
@@ -905,6 +896,12 @@ fn main() {
         }
     };
     loaded_settings.last_profile = initial_stem.clone();
+    // A local upgrade may restore transient controls without saving them to the profile.
+    let resume_page = args.iter().find_map(|a| a.strip_prefix("--resume-page=")?.parse::<usize>().ok());
+    let resume_lock = args.iter().any(|a| a == "--resume-locked");
+    if let Some(level) = args.iter().find_map(|a| a.strip_prefix("--resume-brightness=")?.parse::<u8>().ok()) {
+        initial_profile.brightness = level.min(100);
+    }
 
     let ctx = RenderContext::new(loaded_settings.clock_font.clone());
     let broadcast_status = Arc::new(Mutex::new(BroadcastStatus {
@@ -913,8 +910,16 @@ fn main() {
         ..Default::default()
     }));
 
+    let menu_items = Arc::new(std::sync::OnceLock::<PlaybackMenu>::new());
+    let observer = Arc::clone(&menu_items);
     let app_state = AppState {
-        playback_changed: Arc::new(|_, _| {}),
+        playback_changed: Arc::new(move |running, locked| {
+            if let Some(menu) = observer.get() {
+                // Never wait on a menu operation from a worker the UI may be joining.
+                let items = menu.clone();
+                let _ = menu.toggle.app_handle().run_on_main_thread(move || items.refresh(running, locked));
+            }
+        }),
         editor_dirty: AtomicBool::new(false),
         editor_asleep: AtomicBool::new(false),
         preview: Mutex::default(),
@@ -927,10 +932,6 @@ fn main() {
         api_server: Arc::new(Mutex::new(None)),
         quit_requested: Arc::new(AtomicBool::new(false)),
     };
-    app_state.restart_api();
-    if autostart_broadcast {
-        app_state.start_broadcast_inner(None);
-    }
 
     let app = tauri::Builder::default()
         .manage(app_state)
@@ -938,6 +939,7 @@ fn main() {
             quit_studio,
             set_editor_dirty,
             get_bootstrap,
+            get_diagnostics,
             get_preview_frame,
             get_page_thumbnails,
             get_live_status,
@@ -969,9 +971,9 @@ fn main() {
             }
             // System tray with dynamic actions
             let show_i = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-            let toggle_i = MenuItem::with_id(app, "toggle", "开始 / 停止轮播", true, None::<&str>)?;
-            let next_i = MenuItem::with_id(app, "next", "下一页", true, None::<&str>)?;
-            let lock_i = MenuItem::with_id(app, "lock", "锁定 / 解锁当前页", true, None::<&str>)?;
+            let toggle_i = MenuItem::with_id(app, "toggle", "开始轮播", true, None::<&str>)?;
+            let next_i = MenuItem::with_id(app, "next", "下一页", false, None::<&str>)?;
+            let lock_i = MenuItem::with_id(app, "lock", "锁定当前页", false, None::<&str>)?;
             let b100 = MenuItem::with_id(app, "b100", "亮度 100%", true, None::<&str>)?;
             let b60 = MenuItem::with_id(app, "b60", "亮度 60%", true, None::<&str>)?;
             let b25 = MenuItem::with_id(app, "b25", "亮度 25%", true, None::<&str>)?;
@@ -985,6 +987,9 @@ fn main() {
                 &[&show_i, &sep1, &toggle_i, &next_i, &lock_i, &sep2, &b100, &b60, &b25, &b0, &sep3, &quit_i],
             )?;
 
+            let items = PlaybackMenu { toggle: toggle_i, next: next_i, lock: lock_i };
+            let _ = menu_items.set(items.clone());
+            app.manage(items);
             let tray_res = TrayIconBuilder::with_id("studio")
                 .icon(load_tray_icon())
                 .tooltip("Lumasync Studio")
@@ -1024,9 +1029,6 @@ fn main() {
                             if let Some(ref h) = *st.broadcast.lock().unwrap() {
                                 h.send(BroadcastCmd::SetLock(!cur));
                             }
-                            if let Ok(mut g) = st.broadcast_status.lock() {
-                                g.locked = !cur;
-                            }
                         }
                         "b100" | "b60" | "b25" | "b0" => {
                             let v: u8 = match event.id().as_ref() {
@@ -1052,6 +1054,15 @@ fn main() {
                 log_startup_error(&format!("系统托盘初始化失败：{e}"));
             }
 
+            let state = app.state::<AppState>();
+            state.restart_api();
+            if autostart_broadcast {
+                state.start_broadcast_inner(None);
+                if let Some(ref handle) = *state.broadcast.lock().unwrap() {
+                    if let Some(i) = resume_page { handle.send(BroadcastCmd::SelectPage(i)); }
+                    if resume_lock { handle.send(BroadcastCmd::SetLock(true)); }
+                }
+            }
             let ready = tray_ready(app.handle());
             if !ready { log_startup_error("系统托盘不可用，保留主窗口入口"); }
             if !start_minimized || !ready {
@@ -1073,6 +1084,7 @@ fn main() {
                 let st = window.app_handle().state::<AppState>();
                 let min_to_tray = st.current_settings().minimize_to_tray;
                 if min_to_tray && !st.quit_requested.load(Ordering::SeqCst) {
+                    placement::save(window.app_handle());
                     // Retain a dirty editor while suspended. Release clean WebViews completely.
                     api.prevent_close();
                     if tray_ready(window.app_handle()) {

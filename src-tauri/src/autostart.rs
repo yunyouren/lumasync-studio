@@ -182,7 +182,11 @@ fn read_shortcut(path: &Path) -> Option<(String, String)> {
         Some((t, a))
     });
     if let Ok(mut c) = cache().lock() {
-        if parsed.is_some() { c.insert(key, parsed.clone()); }
+        if parsed.is_some() {
+            c.retain(|k, _| k.0 != key.0);
+            if c.len() >= 8 { c.clear(); }
+            c.insert(key, parsed.clone());
+        }
     }
     parsed
 }

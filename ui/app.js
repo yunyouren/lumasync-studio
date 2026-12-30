@@ -254,6 +254,8 @@ function renderTopControls() {
     sel.appendChild(opt);
   }
 
+  sel.setAttribute("aria-label", "当前方案");
+  sel.title = state.profileStem;
   const pSel = $("portSelect");
   pSel.innerHTML = "";
   const autoOpt = document.createElement("option");
@@ -335,7 +337,53 @@ function renderAutostart() {
 
 function renderStatsBar() {
   const api = state.apiPort ? `API :${state.apiPort}` : "API 关";
-  $("statsText").textContent = `Rust v3.0 · ${api} · ${state.schemas.length} 个程序`;
+  $("statsText").textContent = `v${state.version}  #${state.build} · ${api} · ${state.schemas.length} 个程序`;
+}
+
+async function showDiagnostics() {
+  const dialog = $("diagnosticsDialog");
+  if (!dialog.open) dialog.showModal();
+  $("refreshDiag").disabled = true;
+  $("diagnosticsTime").textContent = "正在检查本次运行状态…";
+  const rows = $("diagRows");
+  const row = (label, value, kind = "") => {
+    const title = document.createElement("dt");
+    const text = document.createElement("dd");
+    title.textContent = label;
+    text.textContent = value;
+    if (kind) text.className = kind;
+    rows.append(title, text);
+  };
+  try {
+    const d = await invoke("get_diagnostics");
+    rows.replaceChildren();
+    const st = d.status;
+    const a = d.autostart;
+    const method = { registry: "注册表", startup_folder: "启动文件夹", both: "注册表和启动文件夹" };
+    const auto = a.disabled_by_windows ? "已被 Windows 禁用" : a.error ||
+      (a.enabled ? (a.matches_current ? "已启用 · " + (method[a.method] || "当前用户") : "路径或参数与当前版本不一致") : "未启用");
+    const port = st.connected ? st.port + " · " + (st.firmware || "已连接") :
+      (d.configured_port || "自动检测") + (st.reconnecting ? " · 重连中" : " · 未占用");
+    $("diagnosticsTime").textContent = "检查于 " + new Date().toLocaleTimeString() + " · 进程 " + d.pid;
+    row("当前版本", "v" + d.version + " · 构建 " + d.build);
+    row("可执行文件", d.exe);
+    row("小屏串口", port, st.connected ? "ok" : st.reconnecting ? "warn" : "");
+    row("播放状态", !st.running ? "已停止" : st.blanked ? "护屏中" : st.reconnecting ? "等待连接" :
+      (st.locked ? "已锁页" : "轮播中") + " · 亮度 " + st.effective_brightness + "%");
+    row("开机自启", auto, a.disabled_by_windows || a.error || (a.enabled && !a.matches_current) ? "warn" : "");
+    row("系统托盘", d.tray_ready ? "图标已注册" : "图标不可用 · 使用任务栏", d.tray_ready ? "ok" : "warn");
+    row("本地 API", d.api_port ? "127.0.0.1:" + d.api_port : d.api_enabled ? "启动失败" : "已关闭");
+    row("显卡采集", d.gpu_source || "等待采样或无可用数据");
+    $("diagError").textContent = st.error || d.last_error || "暂无异常记录";
+    $("diagError").classList.toggle("warn", !!(st.error || d.last_error));
+  } catch (err) {
+    rows.replaceChildren();
+    $("diagnosticsTime").textContent = "本次检查未完成";
+    $("diagError").textContent = String(err?.message || err);
+    $("diagError").classList.add("warn");
+  } finally {
+    $("refreshDiag").disabled = false;
+  }
 }
 
 function renderPlaylist() {
@@ -728,7 +776,7 @@ async function pollStatus() {
     lockBtn.textContent = st.locked ? "🔒 已锁定当前页" : "🔓 锁定当前页";
   } catch (_) {}
   clearTimeout(state.statusTimer);
-  if (!document.hidden) state.statusTimer = setTimeout(pollStatus, 350);
+  if (!document.hidden) state.statusTimer = setTimeout(pollStatus, state.status.running ? 750 : 1500);
 }
 
 async function saveSettingsSilent() {
@@ -866,6 +914,8 @@ function wireEvents() {
   });
 
   wireProfiles();
+  $("diagnoseBtn").onclick = showDiagnostics;
+  $("refreshDiag").onclick = showDiagnostics;
   const inspector = document.querySelector(".inspector");
   inspector.addEventListener("input", captureEdit);
   inspector.addEventListener("compositionend", captureEdit);

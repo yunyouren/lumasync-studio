@@ -1207,6 +1207,14 @@ impl RenderContext {
         let mut should_spawn = false;
         let cached = {
             if let Ok(mut map) = self.ext_cache.lock() {
+                if !map.contains_key(page_id) && map.len() >= 16 {
+                    if let Some(old) = map.iter().filter(|(_, e)| !e.busy).min_by_key(|(_, e)| e.last_spawn)
+                        .map(|(k, _)| k.clone()) {
+                        map.remove(&old);
+                    } else {
+                        return render_error_card(self.fonts.clone(), theme, "请稍后重试", "插件忙");
+                    }
+                }
                 let e = map.entry(page_id.to_string()).or_insert_with(|| ExtEntry {
                     last_spawn: Instant::now() - Duration::from_secs(60),
                     busy: false,

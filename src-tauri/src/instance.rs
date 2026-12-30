@@ -66,13 +66,129 @@ pub fn show() -> Result<(), String> {
     signal(SHOW)
 }
 
+// A status request uses the same session-local events as show/quit. A transient
+// shared page carries one reply. No idle timer, network listener or stale disk snapshot.
+const STATUS: PCWSTR = w!("Local\\LumasyncStudio.Status");
+const DIAGNOSE: PCWSTR = w!("Local\\LumasyncStudio.Diagnose");
+const READY: PCWSTR = w!("Local\\LumasyncStudio.ReplyReady");
+const REPLY: PCWSTR = w!("Local\\LumasyncStudio.Reply");
+const QUERY_LOCK: PCWSTR = w!("Local\\LumasyncStudio.QueryLock");
+const CAPACITY: usize = 64 * 1024;
+
+fn mapping(name: PCWSTR) -> windows::core::Result<OwnedHandle> {
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows::Win32::System::Memory::{CreateFileMappingW, PAGE_READWRITE};
+    unsafe {
+        let h = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            None,
+            PAGE_READWRITE,
+            0,
+            CAPACITY as u32,
+            name,
+        )?;
+        Ok(OwnedHandle::from_raw_handle(h.0))
+    }
+}
+
+fn transfer(map: &OwnedHandle, data: &mut [u8; CAPACITY], writing: bool) -> Result<(), String> {
+    use windows::Win32::System::Memory::{
+        MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE,
+    };
+    let mode = if writing {
+        FILE_MAP_WRITE
+    } else {
+        FILE_MAP_READ
+    };
+    // Both views cover precisely CAPACITY bytes. Only copy into owned memory;
+    // never parse from the mapped pointer. READY is signalled after the copy.
+    unsafe {
+        let view = MapViewOfFile(HANDLE(map.as_raw_handle()), mode, 0, 0, CAPACITY);
+        if view.Value.is_null() {
+            return Err("无法映射状态缓冲区".into());
+        }
+        if writing {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), view.Value.cast(), CAPACITY);
+        } else {
+            std::ptr::copy_nonoverlapping(view.Value.cast(), data.as_mut_ptr(), CAPACITY);
+        }
+        UnmapViewOfFile(view).map_err(|e| e.to_string())
+    }
+}
+
+fn reply(app: &AppHandle, detailed: bool) -> Result<(), String> {
+    let map = mapping(REPLY).map_err(|e| e.to_string())?;
+    let mut bytes = [0; CAPACITY];
+    let mut json = crate::diagnostics::report(Some(app), detailed).to_string();
+    if json.len() >= CAPACITY {
+        json = r#"{"error":"诊断报告超出大小限制"}"#.into();
+    }
+    bytes[..json.len()].copy_from_slice(json.as_bytes());
+    transfer(&map, &mut bytes, true)?;
+    signal(READY)
+}
+
+fn query(detailed: bool) -> Result<serde_json::Value, String> {
+    use windows::Win32::Foundation::WAIT_ABANDONED;
+    use windows::Win32::System::Threading::{ReleaseMutex, ResetEvent, WaitForSingleObject};
+    // Serialize clients, including simultaneous shell and updater requests.
+    let lock = unsafe {
+        OwnedHandle::from_raw_handle(
+            CreateMutexW(None, false, QUERY_LOCK)
+                .map_err(|e| e.to_string())?
+                .0,
+        )
+    };
+    let h = HANDLE(lock.as_raw_handle());
+    let wait = unsafe { WaitForSingleObject(h, 5000) };
+    if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+        return Err("其他状态查询尚未完成".into());
+    }
+    let result = (|| {
+        let map = mapping(REPLY).map_err(|e| e.to_string())?;
+        let ready = event(READY).map_err(|e| e.to_string())?;
+        let handle = HANDLE(ready.as_raw_handle());
+        unsafe { ResetEvent(handle) }.map_err(|e| e.to_string())?;
+        signal(if detailed { DIAGNOSE } else { STATUS })?;
+        if unsafe { WaitForSingleObject(handle, 5000) } != WAIT_OBJECT_0 {
+            return Err("等待运行实例返回状态超时".into());
+        }
+        let mut buf = [0; CAPACITY];
+        transfer(&map, &mut buf, false)?;
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let value: serde_json::Value =
+            serde_json::from_slice(&buf[..end]).map_err(|e| e.to_string())?;
+        if value["running"] != true {
+            return Err("运行实例返回的状态无效".into());
+        }
+        Ok(value)
+    })();
+    unsafe {
+        let _ = ReleaseMutex(h);
+    }
+    result
+}
+
+fn print_report(report: &serde_json::Value) -> Result<(), String> {
+    use std::io::Write;
+    use windows::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+    };
+    unsafe {
+        if GetStdHandle(STD_OUTPUT_HANDLE).is_err() {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+    writeln!(std::io::stdout().lock(), "{report}").map_err(|e| e.to_string())
+}
+
 pub fn listen(app: AppHandle) -> windows::core::Result<()> {
-    let events = [event(SHOW)?, event(QUIT)?];
+    let events = [event(SHOW)?, event(QUIT)?, event(STATUS)?, event(DIAGNOSE)?];
     std::thread::spawn(move || {
         let handles = events.each_ref().map(|e| HANDLE(e.as_raw_handle()));
         loop {
             let index = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) }.0;
-            if index > WAIT_OBJECT_0.0 + 1 {
+            if index >= WAIT_OBJECT_0.0 + handles.len() as u32 {
                 log_startup_error("等待窗口控制命令失败");
                 break;
             }
@@ -87,8 +203,10 @@ pub fn listen(app: AppHandle) -> windows::core::Result<()> {
                         {
                             let _ = show_or_create_main_window(&ui);
                         }
-                    } else {
+                    } else if index == WAIT_OBJECT_0.0 + 1 {
                         quit_studio(ui);
+                    } else if let Err(e) = reply(&ui, index == WAIT_OBJECT_0.0 + 3) {
+                        log_startup_error(&format!("状态查询失败：{e}"));
                     }
                 })
                 .is_err()
@@ -105,6 +223,8 @@ pub enum Control {
     Show,
     Quit,
     Restart,
+    Status,
+    Diagnose,
 }
 
 pub fn parse(args: &[String]) -> Result<Option<Control>, String> {
@@ -119,10 +239,12 @@ pub fn parse(args: &[String]) -> Result<Option<Control>, String> {
             "--show" => Control::Show,
             "--quit" => Control::Quit,
             "--restart" => Control::Restart,
+            "--status" => Control::Status,
+            "--diagnose" => Control::Diagnose,
             _ => continue,
         };
         if args.len() != 1 {
-            return Err("请单独使用 --show、--quit 或 --restart".into());
+            return Err("请单独使用 --show、--quit、--restart、--status 或 --diagnose".into());
         }
         control = Some(action);
     }
@@ -131,6 +253,15 @@ pub fn parse(args: &[String]) -> Result<Option<Control>, String> {
 
 pub fn run(control: Control) -> Result<(), String> {
     let running = || acquire().map(|h| h.is_none()).map_err(|e| e.to_string());
+    if matches!(control, Control::Status | Control::Diagnose) {
+        let detailed = control == Control::Diagnose;
+        let report = if running()? {
+            query(detailed)?
+        } else {
+            crate::diagnostics::report(None, detailed)
+        };
+        return print_report(&report);
+    }
     if running()? {
         if control == Control::Show {
             return show();
@@ -158,6 +289,9 @@ pub fn run(control: Control) -> Result<(), String> {
             cmd.arg("--autostart-broadcast");
         }
     }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let start = Instant::now();
     loop {
@@ -180,6 +314,9 @@ mod tests {
     #[test]
     fn control_arguments_are_exclusive() {
         assert_eq!(parse(&["--show".into()]), Ok(Some(Control::Show)));
+        assert_eq!(parse(&["--status".into()]), Ok(Some(Control::Status)));
+        assert_eq!(parse(&["--diagnose".into()]), Ok(Some(Control::Diagnose)));
+        assert!(parse(&["--diagnose".into(), "--quit".into()]).is_err());
         assert_eq!(parse(&["--quit".into()]), Ok(Some(Control::Quit)));
         assert_eq!(parse(&["--restart".into()]), Ok(Some(Control::Restart)));
         assert!(parse(&["--quit".into(), "--show".into()]).is_err());
@@ -188,6 +325,23 @@ mod tests {
             parse(&["--minimized".into(), "--autostart-broadcast".into()]),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn reply_mapping_has_no_residual_data_between_requests() {
+        let name = w!("Local\\LumasyncStudio.Reply.Test");
+        let one = mapping(name).unwrap();
+        let two = mapping(name).unwrap();
+        let mut input = [0; CAPACITY];
+        input[..5].copy_from_slice(b"hello");
+        let mut output = [0xff; CAPACITY];
+        transfer(&one, &mut input, true).unwrap();
+        transfer(&two, &mut output, false).unwrap();
+        assert!(input == output);
+        input.fill(0);
+        transfer(&one, &mut input, true).unwrap();
+        transfer(&two, &mut output, false).unwrap();
+        assert!(input == output);
     }
 
     #[test]
