@@ -104,6 +104,10 @@ function Start-StudioSession($Session, [string]$ExpectedBuild) {
     $modern = Test-StudioStatusSupport $exe
     $parameters = @()
     if (-not $Session.visible -or $Session.minimized) { $parameters += "--minimized" }
+    if ($Session.profile -and $Session.profile -notmatch '["\\/]') {
+        # This session may have been started with --profile instead of the saved default.
+        $parameters += @("--profile", ('"' + $Session.profile + '"'))
+    }
     if ($Session.status.running) {
         $parameters += "--autostart-broadcast"
         if ($modern) {
@@ -126,6 +130,7 @@ function Start-StudioSession($Session, [string]$ExpectedBuild) {
             catch { $reason = $_.Exception.Message; continue }
             if ($current.pid -ne $proc.Id -or $current.exe -ne $exe) { $reason="wrong process"; continue }
             if ($ExpectedBuild -and $current.build -ne $ExpectedBuild) { throw "Wrong runtime build." }
+            if ($Session.profile -and $current.profile -ne $Session.profile) { throw "Active profile did not restore." }
             if (-not $current.tray_ready) { $reason="tray not registered"; continue }
             if ($Session.api_port -and $current.api_port -ne $Session.api_port) { $reason="API not restored"; continue }
             if ($Session.visible -and -not $Session.minimized -and -not $current.visible) { $reason="window not restored"; continue }

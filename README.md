@@ -64,6 +64,7 @@ $exe = Join-Path $env:LOCALAPPDATA 'Programs\LumasyncStudio\LumasyncStudio.exe'
 - `.\build_release.ps1 -Rollback` 使用安装目录中 `cache\LumasyncStudio.previous.exe` 回退一版，同时重建便携包。保留当前配置，不回退用户数据。两次版本间的切换可逆。
 - `-SkipInstall` 仅更新便携版，`-SkipZip` 跳过 ZIP。日常发布建议使用默认参数。
 - `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline` 执行 Rust 测试。具备 NVIDIA 驱动的机器可添加 `-- --include-ignored` 比对 NVML 和兼容方案。
-- `.\tests\release.ps1` 在隔离目录模拟更新和失败回退。`python tests/editor.py` 使用 Playwright 和本机 Edge 验证编辑器，测试时通过模拟接口隔离个人数据和串口。
+- `.\tests\release.ps1` 在隔离目录模拟更新和失败回退。关闭主程序后，加上 `-TestRuntime` 可用独立配置验证关闭 HTTP 后的诊断和串口断线状态。如果本机还保留另一份 3.1 或更新的构建，会额外演练真实进程启动检查失败后的回退。
+- `python tests/editor.py` 使用 Playwright 和本机 Edge 验证编辑器，测试时通过模拟接口隔离个人数据和串口。
 
 原 Python 项目保留在 `../lumasync_control/`，可供查阅串口协议和脚本示例。
