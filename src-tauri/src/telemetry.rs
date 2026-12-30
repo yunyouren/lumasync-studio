@@ -17,6 +17,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 // System telemetry (sysinfo + non-blocking nvidia-smi)
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct GpuSnapshot {
     pub name: String,

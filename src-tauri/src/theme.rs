@@ -49,6 +49,7 @@ pub struct ThemeMeta {
     pub accent: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ScreenTheme {
     pub id: String,

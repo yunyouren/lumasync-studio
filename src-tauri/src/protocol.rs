@@ -18,6 +18,7 @@ pub const USB_PID: u16 = 0xFE0C;
 pub const DEFAULT_BAUD: u32 = 1_000_000;
 pub const DEFAULT_TAG: u8 = 0x01;
 
+#[allow(dead_code)]
 pub const CMD_CLOCK: u8 = 0x03;
 pub const CMD_IMAGE_CHUNK: u8 = 0x04;
 pub const CMD_HANDSHAKE: u8 = 0x0B;

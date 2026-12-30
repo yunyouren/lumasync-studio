@@ -18,6 +18,7 @@
         "minHeight": 700,
         "backgroundColor": "#0b0d12",
         "visible": false,
+        "create": false,
         "center": true
       }
     ],

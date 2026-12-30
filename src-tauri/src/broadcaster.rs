@@ -57,12 +57,14 @@ pub struct BroadcastStatus {
     pub chunks: u64,
 }
 
+#[allow(dead_code)]
 pub struct BroadcastHandle {
     pub tx: Sender<BroadcastCmd>,
     status: Arc<Mutex<BroadcastStatus>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
+#[allow(dead_code)]
 impl BroadcastHandle {
     pub fn snapshot(&self) -> BroadcastStatus {
         self.status.lock().map(|g| g.clone()).unwrap_or_default()

@@ -251,25 +251,71 @@ fn apply_dark_titlebar(window: &tauri::WebviewWindow) {
     }
 }
 
-fn show_or_create_main_window(app: &AppHandle) {
+fn webview_data_dir() -> std::path::PathBuf {
+    let preferred = app_root().join("cache").join("webview");
+    if std::fs::create_dir_all(&preferred).is_ok() {
+        return preferred;
+    }
+    let fallback = std::env::temp_dir().join("LumasyncStudioWebView");
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
+fn log_startup_error(msg: &str) {
+    let path = app_root().join("studio_startup.log");
+    let line = format!("[{}] {msg}\n", chrono::Local::now().to_rfc3339());
+    let _ = std::fs::write(path, line);
+}
+
+#[cfg(windows)]
+fn show_error_dialog(title: &str, message: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
+    }
+    let t: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();
+    let m: Vec<u16> = OsStr::new(message).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        MessageBoxW(0, m.as_ptr(), t.as_ptr(), 0x10); // MB_ICONERROR
+    }
+}
+
+#[cfg(not(windows))]
+fn show_error_dialog(_title: &str, _message: &str) {}
+
+fn show_or_create_main_window(app: &AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
         #[cfg(windows)]
         apply_dark_titlebar(&win);
-        return;
+        return Ok(());
     }
+    let data_dir = webview_data_dir();
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Lumasync Studio — 小屏内容工坊")
+        .data_directory(data_dir)
+        .background_color(tauri::window::Color(11, 13, 18, 255))
         .inner_size(1380.0, 840.0)
         .min_inner_size(1120.0, 700.0)
         .center()
         .visible(true);
-    if let Ok(win) = builder.build() {
-        #[cfg(windows)]
-        apply_dark_titlebar(&win);
-        let _ = win.set_focus();
+    match builder.build() {
+        Ok(win) => {
+            #[cfg(windows)]
+            apply_dark_titlebar(&win);
+            let _ = win.show();
+            let _ = win.set_focus();
+            Ok(())
+        }
+        Err(e) => {
+            let msg = format!("创建主窗口失败：{e}");
+            log_startup_error(&msg);
+            show_error_dialog("Lumasync Studio 启动失败", &msg);
+            Err(msg)
+        }
     }
 }
 
@@ -762,7 +808,7 @@ fn main() {
                 &[&show_i, &sep1, &toggle_i, &next_i, &lock_i, &sep2, &b100, &b60, &b25, &b0, &sep3, &quit_i],
             )?;
 
-            TrayIconBuilder::new()
+            let tray_res = TrayIconBuilder::new()
                 .icon(load_tray_icon())
                 .tooltip("Lumasync Studio")
                 .menu(&menu)
@@ -774,13 +820,15 @@ fn main() {
                         ..
                     } = event
                     {
-                        show_or_create_main_window(tray.app_handle());
+                        let _ = show_or_create_main_window(tray.app_handle());
                     }
                 })
                 .on_menu_event(|app, event| {
                     let st = app.state::<AppState>();
                     match event.id().as_ref() {
-                        "show" => show_or_create_main_window(app),
+                        "show" => {
+                            let _ = show_or_create_main_window(app);
+                        }
                         "toggle" => {
                             let is_running = st.broadcast.lock().unwrap().is_some();
                             if is_running {
@@ -829,18 +877,14 @@ fn main() {
                         _ => {}
                     }
                 })
-                .build(app)?;
+                .build(app);
 
-            if start_minimized {
-                // Immediately destroy the initial WebView2 window so idle background RAM stays minimal.
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.destroy();
-                }
-            } else if let Some(win) = app.get_webview_window("main") {
-                #[cfg(windows)]
-                apply_dark_titlebar(&win);
-                let _ = win.show();
-                let _ = win.set_focus();
+            if let Err(e) = tray_res {
+                log_startup_error(&format!("系统托盘初始化失败：{e}"));
+            }
+
+            if !start_minimized {
+                let _ = show_or_create_main_window(app.handle());
             }
             Ok(())
         })
