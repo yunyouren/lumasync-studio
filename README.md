@@ -1,17 +1,25 @@
-# Lumasync Studio v3 — Rust + Tauri v2
+# Lumasync Studio 3.1
 
-基于 **Rust + Tauri v2** 完全重构的 Lumasync 428×140 桌面副屏控制软件。工业极简暗黑界面（WebView2）、2× 超采样抗锯齿矢量渲染引擎、5 套全局小屏主题、原生 WinRT 媒体封面同步与极低内存后台托盘常驻。
+Windows 桌面小屏控制器。Rust 负责渲染、串口和后台轮播，Tauri 负责编辑器和系统托盘。在 856×280 画布绘制，降采样到 428×140 RGB565 后按变化分块发送。
 
-## 核心特性
+## 日常使用
 
-- **极简单文件便携版**：编译为单个 `LumasyncStudio.exe`（无 `_internal` Python 运行库目录）；关闭窗口后销毁 WebView2 进程，仅留纯 Rust 后台托盘与串口广播线程。
-- **工业极简暗黑 UI**：Windows 11 原生暗色标题栏、CNC 磨砂硬件机身预览框（含环境背光辉光与实时亮度模拟）、缩略图拖拽排序播放列表、现代 Toggle 开关与原生态取色器。
-- **2× 抗锯齿渲染与 5 套主题**：基于 `tiny-skia` + `fontdue` 在 `856×280` 矢量画布渲染后降采样至 `428×140` RGB565；支持 **工业碳黑 / OLED 纯黑 / 赛博青紫 / 暖灰纸感 / 自定义壁纸** 与 3 种时钟风格（**几何 / 等宽 / 翻页**）。
-- **原生 WinRT 媒体 + 专辑封面**：直接调用 Windows `GlobalSystemMediaTransportControls`（不再启动 PowerShell 子进程），自动读取圆角专辑封面、动态频谱条与 LRCLIB 同步歌词。
-- **8 大内置内容程序**：`clock_weather`、`system_monitor`（含非阻塞 NVIDIA GPU 占用/温度/显存）、`now_playing`、`focus_timer`（暂停/重置/跳过）、`countdown`、`ticker`、`custom_card`、`gallery`。
-- **外部插件桥接**：将 `.json` 清单放入 `my_plugins/`，通过调用任意外部脚本输出 JSON 卡片或 PNG 图片字节扩展新画面，无需重新编译 Rust。示例见 `examples/hello_plugin.json` 与 `examples/hello_plugin.py`。
-- **全天候护屏与自动重连**：USB 断线/休眠自动退避重连、Windows 锁屏自动熄屏或降亮、键鼠空闲降亮、跨午夜定时降亮。
-- **双模式开机自启**：同时兼容注册表 `HKCU\...\Run` 与 Windows 启动文件夹 `LumasyncStudio.lnk`（安全软件拦截注册表写入时自动弹出可操作引导）。
+- 桌面快捷方式和当前用户安装目录统一使用 `%LOCALAPPDATA%\Programs\LumasyncStudio\LumasyncStudio.exe`。托盘图标可能在 Windows 的隐藏图标区。再次双击程序会唤醒已有窗口。
+- 编辑文字、颜色或其他属性后，停顿约 300 毫秒会刷新预览。切页或排序保留编辑结果。**应用更改**把草稿交给当前轮播，**保存**或 **Ctrl+S** 同时更新方案文件。未应用的草稿不会随普通切页或排序上屏。
+- 在 **方案 → 管理** 中可以将当前内容另存为副本、重命名或删除当前方案。重名不会覆盖其他方案。删除后切换到另一个可用方案，原文件保留在 `profiles/.trash/`，可将它复制回上级目录并换一个未使用的文件名。至少保留一个可用方案。
+- 切换方案或从界面退出时，未保存的修改会触发提示。关闭到托盘时，无草稿的编辑器会释放 WebView，有草稿时隐藏并挂起。编辑器会在本机暂存当前草稿，重新打开同一方案时可选择恢复。请用保存功能长期保留修改。
+- 窗口大小、位置和最大化状态在关闭时保存到 `studio_window.json`。如果原显示器已断开，窗口会在可见屏幕重新打开。
+- 右下角 **启动诊断** 显示当前运行路径、版本、构建编号、串口、自启、系统托盘、本地 API、显卡采集方式和最近异常。托盘菜单按实际状态显示开始、停止、锁定或解锁。
+- 串口断线后会自动重试。重连前收到的亮度、页面、方案和锁定操作仍按顺序生效。临时通知按有效期显示。锁屏保护、闲置降亮和夜间设置继续优先。
+
+## 内容与资源使用
+
+支持时钟天气、系统监控、正在播放、番茄钟、倒计时、跑马灯、自定义卡片和相册。外部插件示例见 `examples/`，插件清单放在 `my_plugins/`。只启用信任的插件。
+
+- 时钟按下一秒或下一分钟刷新。天气请求进行中会额外检查返回结果。静态相册每两秒核对文件版本，未变化时复用原图。GIF 使用原始帧间隔，零时长按 10 毫秒处理。硬件传输较慢时按时间轴跳过已过期的帧。
+- 单文件和单张解码内容各限 64 MiB，单边不超过 8192 像素，GIF 最多 512 帧。超出限制时显示错误卡。解码缓存最多保留 16 项，总计 96 MiB，解码过程有额外临时缓冲。相册最多缓存 8 个来源，每个目录最多读取 4096 张图片。
+- 系统监控优先使用系统目录中的 NVIDIA NVML，缺失或不可用时回退到 `nvidia-smi`。监控和媒体页按需采集，字体归属、字宽和缩略图按内容复用。
+- `studio_startup.log` 和上一份 `.log.1` 各限 512 KiB。天气文件最多 32 个，合计不超过 2 MiB。程序不会因这项清理删除方案、用户图片、插件或浏览器数据。
 
 ## 本机 HTTP 推送 API（`127.0.0.1:18428`）
 
@@ -24,46 +32,38 @@
 | `/api/page` | `POST` | `{"action":"next"}` 等，支持 `next`、`prev`、`lock`、`unlock`、`toggle_lock`、`select` |
 | `/api/broadcast` | `POST` | `{"action":"start"}` 等，支持 `start`、`stop`、`toggle` |
 
-## 控制正在运行的程序
+## 命令行诊断和控制
 
-从当前安装目录运行以下命令，每次只选一条。命令通过当前 Windows 会话中的命名事件工作，即使关闭本地 HTTP 接口也可使用。
+在 PowerShell 运行。诊断命令输出 UTF-8 JSON，使用 Windows 会话内的事件和共享内存，不依赖本地 HTTP API。即使程序已经退出也可检查版本和自启配置。
 
 ```powershell
 $exe = Join-Path $env:LOCALAPPDATA 'Programs\LumasyncStudio\LumasyncStudio.exe'
-& $exe --show
-& $exe --quit
-& $exe --restart
+& $exe --status   | ConvertFrom-Json
+& $exe --diagnose | ConvertFrom-Json
 ```
 
-- `--show` 唤醒主窗口。没有实例时打开程序，默认不启动轮播。
-- `--quit` 停止轮播、释放串口并退出。已经退出时也返回成功。
-- `--restart` 等待旧实例退出后，从调用命令的 EXE 所在目录重新加载配置，按保存的静默启动和自动轮播偏好启动。未运行时直接启动。
+- `running` 表示主程序是否在运行，`status.running` 表示是否在轮播，`status.connected` 表示串口是否已连接。`tray_ready` 表示系统托盘图标已注册，Windows 仍可将它折叠到隐藏区域。
+- `--show` 唤醒主窗口。未运行时打开编辑器，默认不启动轮播。
+- `--quit` 正常停止轮播，释放串口并退出。重复调用无副作用。
+- `--restart` 等待旧实例正常退出，从调用命令的目录重新加载配置，按保存的静默启动和轮播偏好启动。这两条控制命令适用于脚本，不显示交互确认框。请先保存草稿。
+- `--minimized` 启动到托盘，`--autostart-broadcast` 启动后开始轮播，`--profile <name>` 指定不含扩展名的初始方案。可组合使用这三项。
+- `--selftest` 单独运行无界面自检，在程序目录生成 `studio_selftest.json`。它检查八个内置程序、卡片和护屏策略，不占用串口。
 
-退出和重启不弹确认框，请先保存编辑。重启会重置轮播进度。正常返回表示命令已送达、退出已完成或新实例已建立控制通道，串口连接可能仍在进行。失败时查看程序目录下的 `studio_startup.log`。
+## 本机发布与回退
 
-需要等待命令并检查退出码时，可在 PowerShell 中使用以下写法。退出码 0 表示成功，1 表示执行失败，2 表示参数冲突。
-
-```powershell
-$p = Start-Process -FilePath $exe -ArgumentList '--show' -PassThru
-$p.WaitForExit()
-$p.ExitCode
-```
-
-## 启动参数
-
-- `--minimized`：启动后直接进入纯 Rust 系统托盘（不创建前端窗口）。
-- `--autostart-broadcast`：启动后自动连接串口并开始轮播。
-- `--profile <name>`：指定初始方案名（无需 `.json`）。
-- `--selftest`：无界面自检并输出 `studio_selftest.json`。
-
-## 测试与构建
+在项目根目录运行，使用已安装的 Rust、Windows 构建工具和本地依赖缓存。
 
 ```powershell
-# 运行单元测试
-cargo test --manifest-path src-tauri/Cargo.toml
-
-# 一键测试 -> Release 编译 -> 部署单文件发行目录 -> 自检 -> 生成 Portable ZIP
 .\build_release.ps1
 ```
 
-> 原 Python 版本保留在工作区 `../lumasync_control/`，作为命令行脚本与协议逆向参考。
+脚本先测试和编译，在全新目录里自检并核对版本，再把同一个 EXE 发布到当前用户安装目录、工作区的 `LumasyncStudio\` 和 `LumasyncStudio-portable.zip`。压缩包只含 EXE、说明、默认素材和示例，不包含个人配置。更新保留原有方案、插件、壁纸、偏好和开机自启状态。
+
+若旧实例正在运行，脚本确认目标进程后请求正常退出，替换文件，再恢复先前的窗口和轮播状态。3.1 起会检查未保存草稿、托盘和构建编号，恢复当前播放页、亮度和锁定状态。连接过小屏时还会检查重连和首帧。启动检查失败会尝试恢复旧文件并重新启动原版本。没有运行实例时，发布完成后保持退出状态。
+
+- `.\build_release.ps1 -Rollback` 使用安装目录中 `cache\LumasyncStudio.previous.exe` 回退一版，同时重建便携包。保留当前配置，不回退用户数据。两次版本间的切换可逆。
+- `-SkipInstall` 仅更新便携版，`-SkipZip` 跳过 ZIP。日常发布建议使用默认参数。
+- `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline` 执行 Rust 测试。具备 NVIDIA 驱动的机器可添加 `-- --include-ignored` 比对 NVML 和兼容方案。
+- `.\tests\release.ps1` 在隔离目录模拟更新和失败回退。`python tests/editor.py` 使用 Playwright 和本机 Edge 验证编辑器，测试时通过模拟接口隔离个人数据和串口。
+
+原 Python 项目保留在 `../lumasync_control/`，可供查阅串口协议和脚本示例。
