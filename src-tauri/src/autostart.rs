@@ -44,11 +44,20 @@ fn cache() -> &'static Mutex<HashMap<ShortcutCacheKey, Option<(String, String)>>
     SC_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn access_denied_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    message.contains("拒绝") || lower.contains("access") || lower.contains("permission denied")
+}
+
 pub fn startup_folder() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         return PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup");
     }
-    PathBuf::from(r"C:\Users\Public\Startup")
+    if let Ok(program_data) = std::env::var("PROGRAMDATA") {
+        return PathBuf::from(program_data)
+            .join(r"Microsoft\Windows\Start Menu\Programs\Startup");
+    }
+    PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup")
 }
 
 pub fn shortcut_path(folder: Option<&Path>) -> PathBuf {
@@ -256,15 +265,37 @@ pub fn create_local_shortcut(
 }
 
 pub fn remove_startup_shortcut(folder: Option<&Path>) -> bool {
+    remove_startup_shortcut_checked(folder).unwrap_or(false)
+}
+
+fn remove_startup_shortcut_checked(folder: Option<&Path>) -> Result<bool, AutostartError> {
     let lnk = shortcut_path(folder);
-    if !lnk.is_file() {
-        return false;
+    let metadata = match std::fs::symlink_metadata(&lnk) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(AutostartError {
+                permission_denied: e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(5),
+                message: format!("检查启动快捷方式失败：{e}"),
+            })
+        }
+    };
+    if !metadata.file_type().is_file() {
+        return Err(AutostartError {
+            permission_denied: false,
+            message: format!("启动项路径不是文件：{}", lnk.display()),
+        });
     }
-    let ok = std::fs::remove_file(&lnk).is_ok();
+    std::fs::remove_file(&lnk).map_err(|e| AutostartError {
+        permission_denied: e.kind() == std::io::ErrorKind::PermissionDenied
+            || e.raw_os_error() == Some(5),
+        message: format!("删除启动快捷方式失败：{e}"),
+    })?;
     if let Ok(mut c) = cache().lock() {
         c.clear();
     }
-    ok
+    Ok(true)
 }
 
 pub fn status(minimized: bool, autostart_broadcast: bool, folder: Option<&Path>) -> AutostartStatus {
@@ -348,38 +379,67 @@ pub fn enable(
     Ok(command)
 }
 
+pub fn refresh_existing(minimized: bool, autostart_broadcast: bool) -> Result<bool, AutostartError> {
+    let (registry, read_error) = read_reg_value(VALUE_NAME);
+    if let Some(error) = read_error {
+        return Err(AutostartError {
+            permission_denied: access_denied_message(&error),
+            message: format!("读取开机自启注册表失败：{error}"),
+        });
+    }
+    let startup_shortcut = shortcut_path(None).is_file();
+    if registry.is_none() && !startup_shortcut {
+        return Ok(false);
+    }
+    if registry.is_some() {
+        enable(minimized, autostart_broadcast, "registry")?;
+    }
+    if startup_shortcut {
+        create_startup_shortcut(minimized, autostart_broadcast, None)?;
+    }
+    Ok(true)
+}
+
 pub fn disable() -> Result<bool, AutostartError> {
     let mut removed = false;
-    let mut reg_err: Option<AutostartError> = None;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    match hkcu.open_subkey_with_flags(RUN_SUBKEY, KEY_SET_VALUE) {
-        Ok(key) => match key.delete_value(VALUE_NAME) {
-            Ok(()) => removed = true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                reg_err = Some(AutostartError {
-                    permission_denied: e.kind() == std::io::ErrorKind::PermissionDenied
-                        || e.raw_os_error() == Some(5),
-                    message: e.to_string(),
-                });
-            }
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            if read_reg_value(VALUE_NAME).0.is_some() {
-                reg_err = Some(AutostartError {
-                    permission_denied: e.kind() == std::io::ErrorKind::PermissionDenied
-                        || e.raw_os_error() == Some(5),
-                    message: e.to_string(),
-                });
-            }
-        }
+    let (existing, read_error) = read_reg_value(VALUE_NAME);
+    if let Some(error) = read_error {
+        return Err(AutostartError {
+            permission_denied: access_denied_message(&error),
+            message: format!("读取开机自启注册表失败：{error}"),
+        });
     }
-    if remove_startup_shortcut(None) {
+    if existing.is_some() {
+        let key = hkcu
+            .open_subkey_with_flags(RUN_SUBKEY, KEY_SET_VALUE)
+            .map_err(|e| AutostartError {
+                permission_denied: e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(5),
+                message: format!("打开开机自启注册表失败：{e}"),
+            })?;
+        key.delete_value(VALUE_NAME).map_err(|e| AutostartError {
+            permission_denied: e.kind() == std::io::ErrorKind::PermissionDenied
+                || e.raw_os_error() == Some(5),
+            message: format!("删除开机自启注册表项失败：{e}"),
+        })?;
         removed = true;
     }
-    if let Some(err) = reg_err {
-        return Err(err);
+    if remove_startup_shortcut_checked(None)? {
+        removed = true;
+    }
+    let (remaining, read_error) = read_reg_value(VALUE_NAME);
+    if let Some(error) = read_error {
+        return Err(AutostartError {
+            permission_denied: access_denied_message(&error),
+            message: format!("验证开机自启状态失败：{error}"),
+        });
+    }
+    if remaining.is_some() || shortcut_path(None).exists() {
+        return Err(AutostartError {
+            permission_denied: false,
+            message: "开机自启项目仍然存在，未能确认关闭成功".into(),
+        });
     }
     Ok(removed)
 }
@@ -390,8 +450,14 @@ mod tests {
 
     #[test]
     fn startup_folder_shortcut_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("lumasync_rs_lnk_灵驹_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!(".test-autostart-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let lnk = create_startup_shortcut(true, true, Some(&dir)).expect("create lnk");
         assert!(lnk.is_file());
         let st = status(true, true, Some(&dir));
@@ -399,6 +465,24 @@ mod tests {
         assert!(st.enabled);
         assert!(st.matches_current, "expected={} sc={:?}", st.expected, st.shortcut_command);
         assert!(remove_startup_shortcut(Some(&dir)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shortcut_removal_reports_missing_and_removed() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!(".test-shortcut-remove-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!remove_startup_shortcut_checked(Some(&dir)).unwrap());
+        let path = shortcut_path(Some(&dir));
+        std::fs::write(&path, b"test").unwrap();
+        assert!(remove_startup_shortcut_checked(Some(&dir)).unwrap());
+        assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

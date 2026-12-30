@@ -265,6 +265,7 @@ impl Profile {
     }
 
     pub fn load(stem: &str) -> Result<Self, String> {
+        validate_profile_stem(stem)?;
         let path = profiles_dir().join(format!("{stem}.json"));
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("读取方案 {} 失败: {e}", path.display()))?;
@@ -274,6 +275,7 @@ impl Profile {
     }
 
     pub fn save(&self, stem: &str) -> Result<Self, String> {
+        validate_profile_stem(stem)?;
         let clean = self.clone().normalize();
         let dir = profiles_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建方案目录失败: {e}"))?;
@@ -284,6 +286,17 @@ impl Profile {
         std::fs::rename(&tmp, &path).map_err(|e| format!("保存方案失败: {e}"))?;
         Ok(clean)
     }
+}
+
+fn validate_profile_stem(stem: &str) -> Result<(), String> {
+    if stem.trim().is_empty()
+        || stem == "."
+        || stem == ".."
+        || stem.chars().any(|ch| matches!(ch, '/' | '\\' | ':'))
+    {
+        return Err("方案名无效".into());
+    }
+    Ok(())
 }
 
 pub fn list_profile_stems() -> Vec<String> {
@@ -309,8 +322,14 @@ mod tests {
 
     #[test]
     fn settings_normalize_and_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("lumasync_rs_set_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join(format!(".test-settings-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("studio_settings.json");
         let s = AppSettings {
             last_profile: "showcase".into(),
@@ -327,5 +346,20 @@ mod tests {
         assert_eq!(loaded.local_api_port, 18428);
         assert_eq!(saved.local_api_port, loaded.local_api_port);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_stem_rejects_path_components() {
+        for stem in [
+            "",
+            "..",
+            "../outside",
+            r"..\outside",
+            "nested/name",
+            "C:outside",
+        ] {
+            assert!(validate_profile_stem(stem).is_err(), "accepted {stem:?}");
+        }
+        assert!(validate_profile_stem("showcase_中文-1").is_ok());
     }
 }

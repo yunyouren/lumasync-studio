@@ -43,6 +43,24 @@ struct AppState {
     quit_requested: Arc<AtomicBool>,
 }
 
+#[cfg(windows)]
+fn acquire_single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    let handle = unsafe { CreateMutexW(None, false, w!("Local\\LumasyncStudio.SingleInstance")) }.ok()?;
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        return None;
+    }
+    Some(handle)
+}
+
+#[cfg(not(windows))]
+fn acquire_single_instance() -> Option<()> {
+    Some(())
+}
+
 impl AppState {
     fn current_settings(&self) -> AppSettings {
         self.settings.lock().map(|g| g.clone()).unwrap_or_default()
@@ -557,6 +575,20 @@ fn save_app_settings_cmd(
 ) -> Result<Value, String> {
     let old = state.current_settings();
     let saved = settings.save_to(&settings_path())?;
+    let autostart_update_error = if old.start_minimized != saved.start_minimized
+        || old.autostart_broadcast != saved.autostart_broadcast
+    {
+        let was_enabled = autostart::status(old.start_minimized, old.autostart_broadcast, None).enabled;
+        if was_enabled {
+            autostart::refresh_existing(saved.start_minimized, saved.autostart_broadcast)
+                .err()
+                .map(|e| e.message)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     state.ctx.set_clock_font(&saved.clock_font);
     *state.settings.lock().unwrap() = saved.clone();
     if old.local_api_enabled != saved.local_api_enabled || old.local_api_port != saved.local_api_port
@@ -570,7 +602,8 @@ fn save_app_settings_cmd(
     Ok(json!({
         "settings": saved,
         "api_port": api_port,
-        "autostart": autostart::status(saved.start_minimized, saved.autostart_broadcast, None)
+        "autostart": autostart::status(saved.start_minimized, saved.autostart_broadcast, None),
+        "autostart_update_error": autostart_update_error
     }))
 }
 
@@ -737,6 +770,13 @@ fn load_tray_icon() -> TauriImage<'static> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let _single_instance = match acquire_single_instance() {
+        Some(handle) => handle,
+        None => {
+            eprintln!("Lumasync Studio 已在运行");
+            return;
+        }
+    };
     if args.iter().any(|a| a == "--selftest") {
         std::process::exit(run_selftest());
     }

@@ -352,6 +352,7 @@ input:checked + .pill-switch::after { transform: translateX(12px); background: #
 }
 .page-card.disabled { opacity: 0.52; }
 .page-card.drag-over { border-color: var(--cyan); border-style: dashed; }
+.page-card:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
 
 .page-thumb {
   width: 100%;
@@ -690,3 +691,15 @@ input:checked + .pill-switch::after { transform: translateX(12px); background: #
 .blocked-body ul { padding-left: 18px; }
 .blocked-body code { font-family: var(--font-mono); color: var(--cyan); background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
 .err-box { padding: 9px 11px; border-radius: 8px; background: rgba(255, 93, 110, 0.12); border: 1px solid rgba(255, 93, 110, 0.3); color: #ffb4bd; font-family: var(--font-mono); font-size: 11px; }
+
+@media (max-width: 1260px) {
+  .topbar { flex-wrap: wrap; }
+  .toolbar-controls { min-width: 0; flex-wrap: wrap; }
+  .workspace {
+    grid-template-columns: 240px minmax(0, 1fr) 280px;
+  }
+  .transport-row { flex-wrap: wrap; }
+  .transport-row .spacer { display: none; }
+  .nav-row { justify-content: flex-start; }
+  .range-slider { width: 120px; }
+}

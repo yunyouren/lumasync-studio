@@ -194,7 +194,12 @@ pub fn spawn_broadcaster(
                                         });
                                     }
                                     BroadcastCmd::UpdateProfile(p) => {
-                                        let enabled_old = profile.pages.get(idx).map(|pg| pg.id.clone());
+                                        let enabled_old = profile
+                                            .pages
+                                            .iter()
+                                            .filter(|pg| pg.enabled)
+                                            .nth(idx)
+                                            .map(|pg| pg.id.clone());
                                         profile = p;
                                         base_brightness = profile.brightness.min(100);
                                         let enabled: Vec<_> =

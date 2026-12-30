@@ -919,10 +919,10 @@ impl Canvas2x {
     }
 
     /// Crisp 2× vector weather icon centered at `(cx, cy)`.
-    pub fn draw_weather_icon(&mut self, cx: f32, cy: f32, scale: f32, kind: &str) {
+    pub fn draw_weather_icon(&mut self, cx: f32, cy: f32, scale: f32, kind: &str, light: bool) {
         let sun = Rgba::rgb(255, 184, 65);
-        let cloud = Rgba::rgb(206, 222, 240);
-        let cloud_dark = Rgba::rgb(142, 162, 188);
+        let cloud = if light { Rgba::rgb(92, 86, 78) } else { Rgba::rgb(206, 222, 240) };
+        let cloud_dark = if light { Rgba::rgb(68, 62, 54) } else { Rgba::rgb(142, 162, 188) };
         let draw_cloud = |c: &mut Canvas2x, x: f32, y: f32, s: f32, fill: Rgba| {
             c.fill_circle(x - 10.0 * s, y + 4.0 * s, 9.5 * s, fill);
             c.fill_circle(x + 1.0 * s, y - 3.0 * s, 11.5 * s, fill);

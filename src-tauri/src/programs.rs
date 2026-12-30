@@ -6,6 +6,7 @@ use crate::telemetry::{MediaTelemetry, SystemTelemetry, WeatherTelemetry};
 use crate::theme::{parse_hex_color, Rgba, ScreenTheme};
 use chrono::{Datelike, Local, NaiveDateTime, Timelike, Weekday};
 use image::RgbaImage;
+use image::AnimationDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -398,7 +399,7 @@ pub struct RenderContext {
     pub clock_font: Mutex<String>,
     pub started_at: Instant,
     focus_map: Mutex<HashMap<String, FocusState>>,
-    gallery_cache: Mutex<HashMap<String, (Vec<PathBuf>, HashMap<PathBuf, RgbaImage>)>>,
+    gallery_cache: Mutex<HashMap<String, (Vec<PathBuf>, HashMap<PathBuf, Vec<RgbaImage>>) >>,
     ext_manifests: Mutex<HashMap<String, ExternalPluginManifest>>,
     ext_cache: Arc<Mutex<HashMap<String, ExtEntry>>>,
 }
@@ -587,7 +588,7 @@ impl RenderContext {
         // Divider + weather card (right)
         c.draw_line(284.0, 40.0, 284.0, 120.0, 1.0, theme.divider);
         if let Some(wx) = self.weather.get(&city) {
-            c.draw_weather_icon(318.0, 68.0, 0.95, &wx.kind);
+            c.draw_weather_icon(318.0, 68.0, 0.95, &wx.kind, theme.id == "warm");
             let temp = format!("{:.0}°", wx.temperature.round());
             c.draw_text(350.0, 80.0, &temp, 36.0, FontRole::Display, theme.text_primary);
             let desc = c.fonts.ellipsize(&wx.desc, 13.0, FontRole::Bold, 118.0);
@@ -599,7 +600,7 @@ impl RenderContext {
             let detail_fit = c.fonts.ellipsize(&detail, 10.5, FontRole::Regular, 118.0);
             c.draw_text(298.0, 121.0, &detail_fit, 10.5, FontRole::Regular, theme.text_muted);
         } else {
-            c.draw_weather_icon(318.0, 68.0, 0.9, "cloud");
+            c.draw_weather_icon(318.0, 68.0, 0.9, "cloud", theme.id == "warm");
             c.draw_text(352.0, 79.0, "--°", 32.0, FontRole::Display, theme.text_secondary);
             let city_fit = c.fonts.ellipsize(&city, 12.0, FontRole::Regular, 116.0);
             c.draw_text(298.0, 104.0, &city_fit, 12.0, FontRole::Regular, theme.text_secondary);
@@ -1093,7 +1094,27 @@ impl RenderContext {
 
         let chosen_img: Option<RgbaImage> = (|| {
             let mut cache = self.gallery_cache.lock().ok()?;
-            let entry = cache.entry(p.to_string_lossy().to_string()).or_insert_with(|| {
+            let key = p.to_string_lossy().to_string();
+            let current_files = if p.is_file() {
+                vec![p.clone()]
+            } else if p.is_dir() {
+                std::fs::read_dir(&p)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|fp| {
+                        fp.extension()
+                            .and_then(|x| x.to_str())
+                            .map(|ext| ["png", "jpg", "jpeg", "webp", "bmp", "gif"].contains(&ext.to_ascii_lowercase().as_str()))
+                            .unwrap_or(false)
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let entry = cache.entry(key).or_insert_with(|| {
                 let mut files = Vec::new();
                 if p.is_file() {
                     files.push(p.clone());
@@ -1114,19 +1135,40 @@ impl RenderContext {
                 }
                 (files, HashMap::new())
             });
+            let mut refreshed = current_files;
+            refreshed.sort();
+            if !refreshed.is_empty() && refreshed != entry.0 {
+                entry.0 = refreshed;
+                entry.1.clear();
+            }
             if entry.0.is_empty() {
                 return None;
             }
             let idx = ((self.started_at.elapsed().as_secs_f64() / interval) as usize) % entry.0.len();
             let target = entry.0[idx].clone();
             if let Some(img) = entry.1.get(&target) {
-                return Some(img.clone());
+                let frame_idx = if img.len() > 1 {
+                    ((self.started_at.elapsed().as_secs_f64() * 10.0) as usize) % img.len()
+                } else {
+                    0
+                };
+                return img.get(frame_idx).cloned();
             }
-            let loaded = image::open(&target).ok()?.to_rgba8();
+            let loaded = if target.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("gif")).unwrap_or(false) {
+                let file = std::fs::File::open(&target).ok()?;
+                let frames = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file)).ok()?.into_frames().collect_frames().ok()?;
+                frames.into_iter().map(|f| f.into_buffer()).collect::<Vec<_>>()
+            } else {
+                vec![image::open(&target).ok()?.to_rgba8()]
+            };
+            let frame_idx = if loaded.len() > 1 {
+                ((self.started_at.elapsed().as_secs_f64() * 10.0) as usize) % loaded.len()
+            } else { 0 };
+            let selected = loaded.get(frame_idx)?.clone();
             if entry.1.len() < 16 {
-                entry.1.insert(target, loaded.clone());
+                entry.1.insert(target, loaded);
             }
-            Some(loaded)
+            Some(selected)
         })();
 
         if let Some(ref img) = chosen_img {

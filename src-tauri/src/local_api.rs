@@ -3,11 +3,27 @@
 use crate::broadcaster::BroadcastStatus;
 use image::RgbaImage;
 use serde_json::{json, Value};
+use std::io::Cursor;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tiny_http::{Header, Response, Server};
+
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FRAME_DIMENSION: u32 = 2048;
+const MAX_FRAME_DECODE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_JSON_BYTES: usize = 64 * 1024;
+
+fn decode_frame(bytes: &[u8]) -> image::ImageResult<RgbaImage> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes));
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_FRAME_DIMENSION);
+    limits.max_image_height = Some(MAX_FRAME_DIMENSION);
+    limits.max_alloc = Some(MAX_FRAME_DECODE_BYTES);
+    reader.limits(limits);
+    reader.with_guessed_format()?.decode().map(|img| img.to_rgba8())
+}
 
 #[derive(Debug, Clone)]
 pub enum ApiCommand {
@@ -104,15 +120,27 @@ where
 
                 if method == "POST" && path == "/api/frame" {
                     let mut buf = Vec::new();
-                    if req.as_reader().take(4 * 1024 * 1024).read_to_end(&mut buf).is_err() {
+                    if req
+                        .as_reader()
+                        .take((MAX_FRAME_BYTES + 1) as u64)
+                        .read_to_end(&mut buf)
+                        .is_err()
+                    {
                         let _ = req.respond(json_resp(400, json!({ "ok": false, "error": "读取图片失败" })));
                         continue;
                     }
-                    match image::load_from_memory(&buf) {
+                    if buf.len() > MAX_FRAME_BYTES {
+                        let _ = req.respond(json_resp(
+                            413,
+                            json!({ "ok": false, "error": "图片文件不能超过 4 MiB" }),
+                        ));
+                        continue;
+                    }
+                    match decode_frame(&buf) {
                         Ok(img) => {
                             let duration = parse_query_duration(&full_url, 6.0);
                             on_cmd(ApiCommand::PushImage {
-                                image: img.to_rgba8(),
+                                image: img,
                                 duration,
                             });
                             let _ = req.respond(json_resp(200, json!({ "ok": true, "duration": duration })));
@@ -126,7 +154,25 @@ where
 
                 if method == "POST" {
                     let mut body = String::new();
-                    let _ = req.as_reader().take(65536).read_to_string(&mut body);
+                    if req
+                        .as_reader()
+                        .take((MAX_JSON_BYTES + 1) as u64)
+                        .read_to_string(&mut body)
+                        .is_err()
+                    {
+                        let _ = req.respond(json_resp(
+                            400,
+                            json!({ "ok": false, "error": "读取请求失败" }),
+                        ));
+                        continue;
+                    }
+                    if body.len() > MAX_JSON_BYTES {
+                        let _ = req.respond(json_resp(
+                            413,
+                            json!({ "ok": false, "error": "JSON 请求不能超过 64 KiB" }),
+                        ));
+                        continue;
+                    }
                     let v: Value = if body.trim().is_empty() {
                         json!({})
                     } else {
@@ -229,6 +275,36 @@ mod tests {
             .unwrap();
         assert_eq!(res2["ok"], true);
         assert_eq!(got.lock().unwrap().len(), 1);
+        srv.stop();
+    }
+
+    #[test]
+    fn frame_decode_rejects_excessive_dimensions() {
+        let img = image::RgbaImage::new(MAX_FRAME_DIMENSION + 1, 1);
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        assert!(decode_frame(bytes.get_ref()).is_err());
+    }
+
+    #[test]
+    fn api_rejects_oversized_json_without_dispatching() {
+        let got = Arc::new(Mutex::new(Vec::<ApiCommand>::new()));
+        let got_cb = Arc::clone(&got);
+        let srv = start_api_server(0, Arc::new(Mutex::new(BroadcastStatus::default())), move |cmd| {
+            got_cb.lock().unwrap().push(cmd);
+        })
+        .expect("start api");
+        let base = format!("http://127.0.0.1:{}", srv.bound_port);
+        let body = format!("{{\"action\":\"start\"}}{}", " ".repeat(MAX_JSON_BYTES));
+        let response = reqwest::blocking::Client::new()
+            .post(format!("{base}/api/broadcast"))
+            .body(body)
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(got.lock().unwrap().is_empty());
         srv.stop();
     }
 }

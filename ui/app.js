@@ -33,6 +33,19 @@ function setDirty(flag) {
   $("dirtyBadge").classList.toggle("hidden", !flag);
 }
 
+async function persistSetting(key, value) {
+  const previous = state.settings[key];
+  state.settings[key] = value;
+  try {
+    await saveSettingsSilent();
+    return true;
+  } catch (err) {
+    state.settings[key] = previous;
+    setStatus(`设置保存失败：${err?.message || err}`, true);
+    return false;
+  }
+}
+
 function schemaFor(typeId) {
   return state.schemas.find((s) => s.type_id === typeId) || null;
 }
@@ -87,11 +100,16 @@ function renderThemePills() {
     btn.textContent = labels[t.id] || t.label;
     btn.title = t.label;
     btn.onclick = async () => {
-      state.settings.theme = t.id;
-      await saveSettingsSilent();
+      if (t.id === "wallpaper" && !state.settings.wallpaper_path) {
+        const picked = await invoke("pick_file", { title: "选择壁纸图片" });
+        if (!picked) return;
+        if (!(await persistSetting("wallpaper_path", picked))) return;
+      }
+      if (!(await persistSetting("theme", t.id))) return;
       renderThemePills();
       refreshThumbnails();
       tickPreview();
+      setStatus(`主题已切换：${btn.textContent}`);
     };
     wrap.appendChild(btn);
   }
@@ -143,6 +161,13 @@ function renderPlaylist() {
       (pg.enabled === false ? " disabled" : "");
     card.draggable = true;
     card.dataset.index = String(i);
+    card.tabIndex = 0;
+    card.setAttribute("role", "button");
+    card.setAttribute("aria-pressed", String(i === state.selectedIdx));
+    card.setAttribute(
+      "aria-label",
+      `第 ${i + 1} 页，${pg.name}，${Number(pg.duration).toFixed(0)} 秒。回车选择，Ctrl+Shift+上/下调整顺序`,
+    );
 
     card.innerHTML = `
       <div class="page-thumb"><img id="thumb-${i}" alt="" /></div>
@@ -154,11 +179,17 @@ function renderPlaylist() {
     `;
 
     card.onclick = () => {
-      state.selectedIdx = i;
-      renderPlaylist();
-      renderInspector();
-      refreshThumbnails();
-      tickPreview();
+      selectPage(i);
+    };
+
+    card.onkeydown = async (e) => {
+      if ((e.key === "Enter" || e.key === " ") && !e.ctrlKey && !e.shiftKey) {
+        e.preventDefault();
+        selectPage(i);
+      } else if (e.ctrlKey && e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+        e.preventDefault();
+        await movePage(i, i + (e.key === "ArrowUp" ? -1 : 1));
+      }
     };
 
     card.ondragstart = (e) => {
@@ -174,20 +205,39 @@ function renderPlaylist() {
       e.preventDefault();
       card.classList.remove("drag-over");
       const from = state.dragIdx;
-      if (from === null || from === i) return;
-      const [moved] = state.profile.pages.splice(from, 1);
-      state.profile.pages.splice(i, 0, moved);
-      state.selectedIdx = i;
       state.dragIdx = null;
-      setDirty(true);
-      renderPlaylist();
-      refreshThumbnails();
-      await invoke("update_profile_live", { profile: state.profile });
-      setStatus("已调整播放顺序");
+      if (from !== null) await movePage(from, i);
     };
 
     wrap.appendChild(card);
   });
+}
+
+function selectPage(index) {
+  state.selectedIdx = index;
+  renderPlaylist();
+  $("playlistContainer").querySelector(`[data-index="${index}"]`)?.focus();
+  renderInspector();
+  refreshThumbnails();
+  tickPreview();
+}
+
+async function movePage(from, to) {
+  if (from < 0 || to < 0 || from >= state.profile.pages.length || to >= state.profile.pages.length || from === to) return;
+  const [moved] = state.profile.pages.splice(from, 1);
+  state.profile.pages.splice(to, 0, moved);
+  state.selectedIdx = to;
+  setDirty(true);
+  renderPlaylist();
+  renderInspector();
+  refreshThumbnails();
+  $("playlistContainer").querySelector(`[data-index="${to}"]`)?.focus();
+  try {
+    await invoke("update_profile_live", { profile: state.profile });
+    setStatus("已调整播放顺序");
+  } catch (err) {
+    setStatus(`顺序已调整，但热更新失败：${err?.message || err}`, true);
+  }
 }
 
 function escapeHtml(s) {
@@ -426,6 +476,7 @@ async function saveSettingsSilent() {
   state.autostart = res.autostart;
   renderStatsBar();
   renderAutostart();
+  return res.autostart_update_error || null;
 }
 
 function openAddModal() {
@@ -508,14 +559,22 @@ function openSettingsModal() {
 
 async function handleAutostartToggle() {
   const desired = $("autostartToggle").checked;
+  const previousEnabled = !!state.autostart.enabled;
   try {
     const st = await invoke("set_autostart", { enabled: desired, method: "registry" });
     state.autostart = st;
     renderAutostart();
     setStatus(desired ? "已开启开机自启（注册表）" : "已关闭开机自启");
   } catch (err) {
-    state.autostart = await invoke("get_autostart_status");
-    renderAutostart();
+    try {
+      state.autostart = await invoke("get_autostart_status");
+      renderAutostart();
+    } catch (refreshErr) {
+      state.autostart.enabled = previousEnabled;
+      renderAutostart();
+      setStatus(`无法刷新开机自启状态：${refreshErr?.message || refreshErr}`, true);
+      return;
+    }
     if (err && err.permission_denied) {
       $("autostartErrText").textContent = err.message || "[WinError 5] 拒绝访问";
       $("autostartModal").classList.remove("hidden");
@@ -532,6 +591,10 @@ function wireEvents() {
 
   $("profileSelect").onchange = async (e) => {
     const stem = e.target.value;
+    if (state.dirty && !window.confirm("当前方案有未保存更改，确定切换吗？")) {
+      e.target.value = state.profileStem;
+      return;
+    }
     try {
       state.profile = await invoke("load_profile_cmd", { stem });
       state.profileStem = stem;
@@ -545,6 +608,7 @@ function wireEvents() {
       tickPreview();
       setStatus(`已切换方案：${stem}`);
     } catch (err) {
+      e.target.value = state.profileStem;
       setStatus(`切换方案失败：${err}`, true);
     }
   };
@@ -605,6 +669,10 @@ function wireEvents() {
       renderAutostart();
       setStatus("已通过启动文件夹快捷方式开启开机自启");
     } catch (err) {
+      try {
+        state.autostart = await invoke("get_autostart_status");
+      } catch (_) {}
+      renderAutostart();
       setStatus(`启动文件夹写入也受限：${err?.message || err}`, true);
     }
   };
@@ -620,11 +688,11 @@ function wireEvents() {
 
   document.querySelectorAll("#fontPills .seg-btn").forEach((btn) => {
     btn.onclick = async () => {
-      state.settings.clock_font = btn.dataset.font;
-      await saveSettingsSilent();
+      if (!(await persistSetting("clock_font", btn.dataset.font))) return;
       renderThemePills();
       refreshThumbnails();
       tickPreview();
+      setStatus(`时钟样式已切换：${btn.textContent.trim()}`);
     };
   });
 
@@ -690,8 +758,11 @@ function wireEvents() {
   };
 
   $("portSelect").onchange = async (e) => {
-    state.settings.port = e.target.value;
-    await saveSettingsSilent();
+    const nextPort = e.target.value;
+    if (!(await persistSetting("port", nextPort))) {
+      e.target.value = state.settings.port || "";
+      return;
+    }
     setStatus(`串口已设为：${e.target.value || "自动检测"}`);
   };
   $("refreshPortsBtn").onclick = async () => {
@@ -754,11 +825,16 @@ function wireEvents() {
       local_api_port: Number($("setApiPort").value) || 18428,
     });
     try {
-      await saveSettingsSilent();
+      const autostartWarning = await saveSettingsSilent();
       $("settingsModal").classList.add("hidden");
       refreshThumbnails();
       tickPreview();
-      setStatus("偏好设置已保存并生效");
+      setStatus(
+        autostartWarning
+          ? `偏好设置已保存，但开机自启参数更新失败：${autostartWarning}`
+          : "偏好设置已保存并生效",
+        !!autostartWarning,
+      );
     } catch (err) {
       setStatus(`保存设置失败：${err}`, true);
     }
@@ -771,6 +847,13 @@ function wireEvents() {
     } else if (e.key === "Escape") {
       document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.add("hidden"));
     }
+  });
+
+  window.addEventListener("focus", async () => {
+    try {
+      state.autostart = await invoke("get_autostart_status");
+      renderAutostart();
+    } catch (_) {}
   });
 }
 
