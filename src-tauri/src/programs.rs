@@ -1,0 +1,1332 @@
+//! 8 native 2× antialiased content programs + external JSON/PNG plugin bridge.
+
+use crate::canvas::{render_error_card, render_notification_card, Canvas2x, FontBank, FontRole};
+use crate::settings::{app_root, user_plugins_dir, ProfilePage};
+use crate::telemetry::{MediaTelemetry, SystemTelemetry, WeatherTelemetry};
+use crate::theme::{parse_hex_color, Rgba, ScreenTheme};
+use chrono::{Datelike, Local, NaiveDateTime, Timelike, Weekday};
+use image::RgbaImage;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::io::Write;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FieldDef {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub kind: String, // text|multiline|int|float|bool|choice|color|path
+    #[serde(default)]
+    pub default: Value,
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub help: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgramSchema {
+    pub type_id: String,
+    pub name: String,
+    pub category: String,
+    pub version: String,
+    pub author: String,
+    pub description: String,
+    #[serde(default = "default_refresh")]
+    pub refresh_interval: f64,
+    #[serde(default)]
+    pub fields: Vec<FieldDef>,
+    #[serde(default)]
+    pub source: String,
+}
+
+fn default_refresh() -> f64 {
+    0.25
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExternalPluginManifest {
+    pub type_id: String,
+    pub name: String,
+    #[serde(default = "default_cat")]
+    pub category: String,
+    #[serde(default = "default_ver")]
+    pub version: String,
+    #[serde(default = "default_author")]
+    pub author: String,
+    #[serde(default)]
+    pub description: String,
+    pub command: String,
+    #[serde(default = "default_output")]
+    pub output: String, // "json" | "png"
+    #[serde(default = "default_ext_refresh")]
+    pub refresh_interval: f64,
+    #[serde(default)]
+    pub fields: Vec<FieldDef>,
+}
+
+fn default_cat() -> String {
+    "插件".into()
+}
+fn default_ver() -> String {
+    "1.0".into()
+}
+fn default_author() -> String {
+    "User".into()
+}
+fn default_output() -> String {
+    "json".into()
+}
+fn default_ext_refresh() -> f64 {
+    2.0
+}
+
+fn field(key: &str, label: &str, kind: &str, default: Value, help: &str) -> FieldDef {
+    FieldDef {
+        key: key.into(),
+        label: label.into(),
+        kind: kind.into(),
+        default,
+        min: None,
+        max: None,
+        choices: Vec::new(),
+        help: help.into(),
+    }
+}
+
+pub fn builtin_schemas() -> Vec<ProgramSchema> {
+    vec![
+        ProgramSchema {
+            type_id: "clock_weather".into(),
+            name: "智能时钟 · 天气".into(),
+            category: "时间".into(),
+            version: "3.0".into(),
+            author: "Lumasync Studio".into(),
+            description: "2× 抗锯齿大号时钟（支持几何/等宽/翻页三种风格）、日期星期、城市天气与高低温。".into(),
+            refresh_interval: 0.1,
+            fields: vec![
+                field("label", "顶部标签", "text", Value::String("LUMASYNC HUB".into()), "顶部小徽章文字"),
+                field("city", "天气城市", "text", Value::String("南京栖霞".into()), "区县名自动回退到上级城市"),
+                field("show_seconds", "显示秒数", "bool", Value::Bool(true), ""),
+            ],
+            source: "内置 (Rust)".into(),
+        },
+        ProgramSchema {
+            type_id: "system_monitor".into(),
+            name: "系统监控".into(),
+            category: "电脑".into(),
+            version: "3.0".into(),
+            author: "Lumasync Studio".into(),
+            description: "重排宽松布局的实时仪表盘：CPU/频率、NVIDIA GPU 占用/温度/显存、内存、磁盘、网速。".into(),
+            refresh_interval: 0.35,
+            fields: vec![
+                FieldDef {
+                    key: "network_refresh".into(),
+                    label: "网速采样间隔（秒）".into(),
+                    kind: "float".into(),
+                    default: Value::from(0.5),
+                    min: Some(0.2),
+                    max: Some(5.0),
+                    choices: vec![],
+                    help: "".into(),
+                },
+                field("show_gpu", "显示 GPU 占用与温度（NVIDIA）", "bool", Value::Bool(true), ""),
+            ],
+            source: "内置 (Rust)".into(),
+        },
+        ProgramSchema {
+            type_id: "now_playing".into(),
+            name: "正在播放 · 歌词".into(),
+            category: "媒体".into(),
+            version: "3.0".into(),
+            author: "Lumasync Studio".into(),
+            description: "原生 WinRT SMTC 读取当前媒体：自动展示圆角专辑封面、动态频谱条、进度与 LRCLIB 同步歌词。".into(),
+            refresh_interval: 0.25,
+            fields: vec![field("lyrics", "启用同步歌词（LRCLIB）", "bool", Value::Bool(true), "")],
+            source: "内置 (Rust)".into(),
+        },
+        ProgramSchema {
+            type_id: "focus_timer".into(),
+            name: "专注番茄钟".into(),
+            category: "效率".into(),
+            version: "3.0".into(),
+            author: "Lumasync Studio".into(),
+            description: "圆环进度、轮次与任务名称；支持暂停/继续、重置与跳过阶段。".into(),
+            refresh_interval: 0.2,
+            fields: vec![
+                FieldDef {
+                    key: "focus_minutes".into(),
+                    label: "专注时长（分钟）".into(),
+                    kind: "float".into(),
+                    default: Value::from(25.0),
+                    min: Some(1.0),
+                    max: Some(240.0),
+                    choices: vec![],
+                    help: "".into(),
+                },
+                FieldDef {
+                    key: "break_minutes".into(),
+                    label: "休息时长（分钟）".into(),
+                    kind: "float".into(),
+                    default: Value::from(5.0),
+                    min: Some(0.0),
+                    max: Some(120.0),
+                    choices: vec![],
+                    help: "".into(),
+                },
+                field("task", "任务名称", "text", Value::String("专注工作".into()), ""),
+            ],
+            source: "内置 (Rust)".into(),
+        },
+        ProgramSchema {
+            type_id: "countdown".into(),
+            name: "纪念日 / 倒计时".into(),
+            category: "时间".into(),
+            version: "3.0".into(),
+            author: "Lumasync Studio".into(),
+            description: "倒数任意目标时间（YYYY-MM-DD HH:MM），自动按天/时/分/秒呈现。".into(),
+            refresh_interval: 0.5,
+            fields: vec![
+                field("title", "事件标题", "text", Value::String("跨年倒计时".into()), ""),
+                field("target", "目标时间", "text", Value::String("2027-01-01 00:00".into()), "格式：YYYY-MM-DD HH:MM"),
+                field("done_text", "到达提示", "text", Value::String("目标时刻已到达".into()), ""),
+                field("accent", "强调色", "color", Value::String("#ff7a1a".into()), ""),
+            ],
+            source: "内置 (Rust)".into(),
+        },
+        ProgramSchema {
+            type_id: "ticker".into(),
+            name: "滚动字幕 / 跑马灯".into(),
+            category: "文字".into(),
+            version: "3.0".into(),
+            author: "Lumasync Studio".into(),
+            description: "2× 超采样平滑跑马灯，支持任意中英文消息与自定义颜色/速度。".into(),
+            refresh_interval: 0.035,
+            fields: vec![
+                field("text", "滚动文本", "multiline", Value::String("LUMASYNC STUDIO v3 · RUST + TAURI · 428×140".into()), ""),
+                FieldDef {
+                    key: "size".into(),
+                    label: "字号".into(),
+                    kind: "int".into(),
+                    default: Value::from(34),
+                    min: Some(18.0),
+                    max: Some(64.0),
+                    choices: vec![],
+                    help: "".into(),
+                },
+                FieldDef {
+                    key: "speed".into(),
+                    label: "速度（px/s）".into(),
+                    kind: "float".into(),
+                    default: Value::from(36.0),
+                    min: Some(8.0),
+                    max: Some(160.0),
+                    choices: vec![],
+                    help: "".into(),
+                },
+                field("accent", "强调色", "color", Value::String("#ff7a1a".into()), ""),
+            ],
+            source: "内置 (Rust)".into(),
+        },
+        ProgramSchema {
+            type_id: "custom_card".into(),
+            name: "自定义文字卡片".into(),
+            category: "文字".into(),
+            version: "3.0".into(),
+            author: "Lumasync Studio".into(),
+            description: "极简徽章 + 大标题 + 副标题卡片，适合展示座右铭、提醒或状态看板。".into(),
+            refresh_interval: 1.0,
+            fields: vec![
+                field("badge", "顶部徽章", "text", Value::String("STUDIO CARD".into()), ""),
+                field("title", "大标题", "text", Value::String("保持专注，享受创造".into()), ""),
+                field("subtitle", "副标题", "text", Value::String("Lumasync Studio · 工业极简桌面副屏".into()), ""),
+                field("accent", "强调色", "color", Value::String("#38d9ff".into()), ""),
+            ],
+            source: "内置 (Rust)".into(),
+        },
+        ProgramSchema {
+            type_id: "gallery".into(),
+            name: "相册 / 图片轮播".into(),
+            category: "图片".into(),
+            version: "3.0".into(),
+            author: "Lumasync Studio".into(),
+            description: "支持单张图片或整个文件夹自动轮播（PNG/JPG/WebP/GIF/BMP），可选 contain/cover 适配。".into(),
+            refresh_interval: 0.5,
+            fields: vec![
+                field("path", "图片或文件夹路径", "path", Value::String("demo_poster.png".into()), "相对路径基于软件根目录"),
+                FieldDef {
+                    key: "interval".into(),
+                    label: "每张停留（秒）".into(),
+                    kind: "float".into(),
+                    default: Value::from(5.0),
+                    min: Some(1.0),
+                    max: Some(120.0),
+                    choices: vec![],
+                    help: "".into(),
+                },
+                FieldDef {
+                    key: "fit".into(),
+                    label: "缩放模式".into(),
+                    kind: "choice".into(),
+                    default: Value::String("cover".into()),
+                    min: None,
+                    max: None,
+                    choices: vec!["cover".into(), "contain".into()],
+                    help: "".into(),
+                },
+            ],
+            source: "内置 (Rust)".into(),
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Focus timer state
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct FocusState {
+    pub started_at: Instant,
+    pub paused: bool,
+    pub paused_elapsed: f64,
+}
+
+impl Default for FocusState {
+    fn default() -> Self {
+        Self {
+            started_at: Instant::now(),
+            paused: false,
+            paused_elapsed: 0.0,
+        }
+    }
+}
+
+impl FocusState {
+    pub fn elapsed(&self) -> f64 {
+        if self.paused {
+            self.paused_elapsed.max(0.0)
+        } else {
+            self.started_at.elapsed().as_secs_f64()
+        }
+    }
+
+    pub fn control(&mut self, action: &str, focus_sec: f64, break_sec: f64) {
+        match action {
+            "pause" => {
+                if !self.paused {
+                    self.paused_elapsed = self.started_at.elapsed().as_secs_f64();
+                    self.paused = true;
+                }
+            }
+            "resume" => {
+                if self.paused {
+                    self.started_at = Instant::now() - Duration::from_secs_f64(self.paused_elapsed);
+                    self.paused = false;
+                }
+            }
+            "toggle_pause" => {
+                if self.paused {
+                    self.control("resume", focus_sec, break_sec);
+                } else {
+                    self.control("pause", focus_sec, break_sec);
+                }
+            }
+            "reset" => {
+                self.paused_elapsed = 0.0;
+                self.started_at = Instant::now();
+            }
+            "skip" => {
+                let cycle = (focus_sec + break_sec).max(1.0);
+                let elapsed = self.elapsed();
+                let round_idx = (elapsed / cycle).floor();
+                let inside = elapsed % cycle;
+                let next_elapsed = if break_sec > 0.0 && inside < focus_sec {
+                    round_idx * cycle + focus_sec
+                } else {
+                    (round_idx + 1.0) * cycle
+                };
+                self.paused_elapsed = next_elapsed;
+                self.started_at = Instant::now() - Duration::from_secs_f64(next_elapsed);
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// External plugin cache
+// ---------------------------------------------------------------------------
+
+enum ExtResult {
+    Png(RgbaImage),
+    Card {
+        badge: String,
+        title: String,
+        body: String,
+        accent: String,
+    },
+    Error(String),
+}
+
+struct ExtEntry {
+    last_spawn: Instant,
+    busy: bool,
+    result: Option<ExtResult>,
+}
+
+// ---------------------------------------------------------------------------
+// Render context
+// ---------------------------------------------------------------------------
+
+pub struct RenderContext {
+    pub fonts: Arc<FontBank>,
+    pub system: Arc<SystemTelemetry>,
+    pub weather: Arc<WeatherTelemetry>,
+    pub media: Arc<MediaTelemetry>,
+    pub clock_font: Mutex<String>,
+    pub started_at: Instant,
+    focus_map: Mutex<HashMap<String, FocusState>>,
+    gallery_cache: Mutex<HashMap<String, (Vec<PathBuf>, HashMap<PathBuf, RgbaImage>)>>,
+    ext_manifests: Mutex<HashMap<String, ExternalPluginManifest>>,
+    ext_cache: Arc<Mutex<HashMap<String, ExtEntry>>>,
+}
+
+impl RenderContext {
+    pub fn new(clock_font: String) -> Arc<Self> {
+        let ctx = Arc::new(Self {
+            fonts: FontBank::load(),
+            system: SystemTelemetry::start(),
+            weather: WeatherTelemetry::new(),
+            media: MediaTelemetry::start(),
+            clock_font: Mutex::new(clock_font),
+            started_at: Instant::now(),
+            focus_map: Mutex::new(HashMap::new()),
+            gallery_cache: Mutex::new(HashMap::new()),
+            ext_manifests: Mutex::new(HashMap::new()),
+            ext_cache: Arc::new(Mutex::new(HashMap::new())),
+        });
+        ctx.rescan_external_plugins();
+        ctx
+    }
+
+    pub fn set_clock_font(&self, style: &str) {
+        if let Ok(mut g) = self.clock_font.lock() {
+            *g = style.to_string();
+        }
+    }
+
+    pub fn rescan_external_plugins(&self) -> (usize, Vec<String>) {
+        let mut found = HashMap::new();
+        let mut errors = Vec::new();
+        let dir = user_plugins_dir();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                match std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| serde_json::from_str::<ExternalPluginManifest>(&s).map_err(|e| e.to_string()))
+                {
+                    Ok(m) => {
+                        if m.type_id.trim().is_empty() || m.command.trim().is_empty() {
+                            errors.push(format!("{}: 缺少 type_id 或 command", path.display()));
+                        } else {
+                            found.insert(m.type_id.clone(), m);
+                        }
+                    }
+                    Err(e) => errors.push(format!("{}: {e}", path.file_name().unwrap_or_default().to_string_lossy())),
+                }
+            }
+        }
+        let count = found.len();
+        if let Ok(mut g) = self.ext_manifests.lock() {
+            *g = found;
+        }
+        (count, errors)
+    }
+
+    pub fn all_schemas(&self) -> Vec<ProgramSchema> {
+        let mut out = builtin_schemas();
+        if let Ok(g) = self.ext_manifests.lock() {
+            let mut exts: Vec<_> = g.values().cloned().collect();
+            exts.sort_by(|a, b| a.name.cmp(&b.name));
+            for m in exts {
+                out.push(ProgramSchema {
+                    type_id: m.type_id,
+                    name: m.name,
+                    category: m.category,
+                    version: m.version,
+                    author: m.author,
+                    description: m.description,
+                    refresh_interval: m.refresh_interval.max(0.5),
+                    fields: m.fields,
+                    source: format!("外部插件 ({})", m.command),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn refresh_interval_for(&self, type_id: &str) -> f64 {
+        for s in builtin_schemas() {
+            if s.type_id == type_id {
+                return s.refresh_interval;
+            }
+        }
+        if let Ok(g) = self.ext_manifests.lock() {
+            if let Some(m) = g.get(type_id) {
+                return m.refresh_interval.max(0.5);
+            }
+        }
+        0.25
+    }
+
+    pub fn focus_action(&self, page: &ProfilePage, action: &str) {
+        let focus_sec = get_f64(&page.settings, "focus_minutes", 25.0).max(1.0) * 60.0;
+        let break_sec = get_f64(&page.settings, "break_minutes", 5.0).max(0.0) * 60.0;
+        if let Ok(mut map) = self.focus_map.lock() {
+            let st = map.entry(page.id.clone()).or_default();
+            st.control(action, focus_sec, break_sec);
+        }
+    }
+
+    pub fn render_page(&self, page: &ProfilePage, theme: &ScreenTheme) -> Canvas2x {
+        match page.program.as_str() {
+            "clock_weather" => self.render_clock_weather(&page.settings, theme),
+            "system_monitor" => self.render_system_monitor(&page.settings, theme),
+            "now_playing" => self.render_now_playing(&page.settings, theme),
+            "focus_timer" => self.render_focus(&page.id, &page.settings, theme),
+            "countdown" => self.render_countdown(&page.settings, theme),
+            "ticker" => self.render_ticker(&page.settings, theme),
+            "custom_card" => self.render_custom_card(&page.settings, theme),
+            "gallery" => self.render_gallery(&page.settings, theme),
+            other => self.render_external(other, &page.id, &page.settings, theme),
+        }
+    }
+
+    // ------------------------------------------------------------------ 1. Clock + Weather
+    fn render_clock_weather(&self, s: &Map<String, Value>, theme: &ScreenTheme) -> Canvas2x {
+        let mut c = Canvas2x::new(Arc::clone(&self.fonts));
+        c.fill_theme_bg(theme);
+
+        let now = Local::now();
+        let label = get_str(s, "label", "LUMASYNC HUB");
+        let city = get_str(s, "city", "南京栖霞");
+        let show_sec = get_bool(s, "show_seconds", true);
+        let clock_style = self
+            .clock_font
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "sans".into());
+
+        // Header
+        c.draw_badge(14.0, 11.0, &label, theme.accent_primary, theme.badge_fg_dark);
+        let wd = match now.weekday() {
+            Weekday::Mon => "周一",
+            Weekday::Tue => "周二",
+            Weekday::Wed => "周三",
+            Weekday::Thu => "周四",
+            Weekday::Fri => "周五",
+            Weekday::Sat => "周六",
+            Weekday::Sun => "周日",
+        };
+        let date_str = format!("{}-{:02}-{:02}  {wd}", now.year(), now.month(), now.day());
+        c.draw_text_right(414.0, 24.0, &date_str, 12.0, FontRole::Bold, theme.text_secondary);
+
+        // Main time (left)
+        let role = if clock_style == "mono" {
+            FontRole::Mono
+        } else {
+            FontRole::Display
+        };
+        if clock_style == "flip" {
+            // Split-flap mechanical clock tiles
+            let hh = format!("{:02}", now.hour());
+            let mm = format!("{:02}", now.minute());
+            for (i, part) in [hh, mm].iter().enumerate() {
+                let x = 16.0 + i as f32 * 102.0;
+                c.fill_rounded_rect(x, 38.0, 90.0, 74.0, 10.0, theme.card_fill);
+                c.stroke_rounded_rect(x, 38.0, 90.0, 74.0, 10.0, 1.0, theme.card_border);
+                c.draw_text_center(x + 45.0, 98.0, part, 56.0, FontRole::Display, theme.text_primary);
+                c.draw_line(x + 3.0, 75.0, x + 87.0, 75.0, 1.2, theme.bg_tl.with_alpha(180));
+            }
+            c.fill_circle(112.0, 65.0, 3.0, theme.accent_primary);
+            c.fill_circle(112.0, 85.0, 3.0, theme.accent_primary);
+            if show_sec {
+                let ss = format!("{:02}", now.second());
+                c.fill_rounded_rect(218.0, 64.0, 48.0, 48.0, 8.0, theme.card_fill);
+                c.stroke_rounded_rect(218.0, 64.0, 48.0, 48.0, 8.0, 1.0, theme.card_border);
+                c.draw_text_center(242.0, 99.0, &ss, 28.0, FontRole::Display, theme.accent_secondary);
+                c.draw_line(221.0, 88.0, 263.0, 88.0, 1.0, theme.bg_tl.with_alpha(160));
+            }
+        } else {
+            let hm = format!("{:02}:{:02}", now.hour(), now.minute());
+            let font_sz = if show_sec { 68.0 } else { 76.0 };
+            c.draw_text(16.0, 103.0, &hm, font_sz, role, theme.text_primary);
+            if show_sec {
+                let hm_w = c.fonts.measure(&hm, font_sz, role);
+                let sec = format!(":{:02}", now.second());
+                c.draw_text(16.0 + hm_w + 3.0, 103.0, &sec, 34.0, role, theme.accent_secondary);
+            }
+        }
+
+        // Divider + weather card (right)
+        c.draw_line(284.0, 40.0, 284.0, 120.0, 1.0, theme.divider);
+        if let Some(wx) = self.weather.get(&city) {
+            c.draw_weather_icon(318.0, 68.0, 0.95, &wx.kind);
+            let temp = format!("{:.0}°", wx.temperature.round());
+            c.draw_text(350.0, 80.0, &temp, 36.0, FontRole::Display, theme.text_primary);
+            let desc = c.fonts.ellipsize(&wx.desc, 13.0, FontRole::Bold, 118.0);
+            c.draw_text(298.0, 103.0, &desc, 13.0, FontRole::Bold, theme.text_secondary);
+            let mut detail = wx.city.clone();
+            if let (Some(hi), Some(lo)) = (wx.high, wx.low) {
+                detail.push_str(&format!("  {:.0}°/{:.0}°", hi.round(), lo.round()));
+            }
+            let detail_fit = c.fonts.ellipsize(&detail, 10.5, FontRole::Regular, 118.0);
+            c.draw_text(298.0, 121.0, &detail_fit, 10.5, FontRole::Regular, theme.text_muted);
+        } else {
+            c.draw_weather_icon(318.0, 68.0, 0.9, "cloud");
+            c.draw_text(352.0, 79.0, "--°", 32.0, FontRole::Display, theme.text_secondary);
+            let city_fit = c.fonts.ellipsize(&city, 12.0, FontRole::Regular, 116.0);
+            c.draw_text(298.0, 104.0, &city_fit, 12.0, FontRole::Regular, theme.text_secondary);
+            c.draw_text(298.0, 121.0, "天气加载中…", 10.0, FontRole::Regular, theme.text_muted);
+        }
+
+        // Subtle footer left
+        c.fill_circle(20.0, 127.0, 3.0, theme.accent_ok);
+        c.draw_text(29.0, 130.5, "LIVE CLOCK  ·  428×140", 9.5, FontRole::Mono, theme.text_muted);
+        c
+    }
+
+    // ------------------------------------------------------------------ 2. System Monitor
+    fn render_system_monitor(&self, s: &Map<String, Value>, theme: &ScreenTheme) -> Canvas2x {
+        let mut c = Canvas2x::new(Arc::clone(&self.fonts));
+        c.fill_theme_bg(theme);
+        let snap = self.system.snapshot();
+        let show_gpu = get_bool(s, "show_gpu", true);
+        let now = Local::now();
+
+        c.draw_badge(14.0, 11.0, "SYSTEM MONITOR", theme.accent_primary, theme.badge_fg_dark);
+        let ts = now.format("%H:%M:%S").to_string();
+        c.draw_text_right(414.0, 24.0, &ts, 11.0, FontRole::Mono, theme.text_secondary);
+
+        // Left column: CPU (+ GPU stacked cleanly)
+        if let (true, Some(gpu)) = (show_gpu, snap.gpu.as_ref()) {
+            c.fill_rounded_rect(14.0, 36.0, 152.0, 44.0, 8.0, theme.card_fill);
+            c.stroke_rounded_rect(14.0, 36.0, 152.0, 44.0, 8.0, 0.8, theme.card_border);
+            c.draw_text(23.0, 50.0, "CPU", 9.5, FontRole::Display, theme.accent_primary);
+            c.draw_text(
+                23.0,
+                73.0,
+                &format!("{:.0}%", snap.cpu.clamp(0.0, 100.0)),
+                24.0,
+                FontRole::Display,
+                theme.text_primary,
+            );
+            if snap.cpu_freq_mhz > 0.0 {
+                c.draw_text_right(
+                    157.0,
+                    70.0,
+                    &format!("{:.1} GHz", snap.cpu_freq_mhz / 1000.0),
+                    10.5,
+                    FontRole::Mono,
+                    theme.text_muted,
+                );
+            }
+
+            c.fill_rounded_rect(14.0, 86.0, 152.0, 44.0, 8.0, theme.card_fill);
+            c.stroke_rounded_rect(14.0, 86.0, 152.0, 44.0, 8.0, 0.8, theme.card_border);
+            c.draw_text(23.0, 100.0, "GPU", 9.5, FontRole::Display, theme.accent_secondary);
+            c.draw_text(
+                23.0,
+                123.0,
+                &format!("{:.0}%", gpu.util.clamp(0.0, 100.0)),
+                24.0,
+                FontRole::Display,
+                theme.accent_ok,
+            );
+            let tc = if gpu.temp >= 75.0 {
+                theme.accent_primary
+            } else {
+                theme.accent_secondary
+            };
+            c.draw_text_right(157.0, 104.0, &format!("{:.0}°C", gpu.temp), 12.0, FontRole::Display, tc);
+            if gpu.mem_total_mb > 0.0 {
+                c.draw_text_right(
+                    157.0,
+                    121.0,
+                    &format!("{:.1}/{:.0}G", gpu.mem_used_mb / 1024.0, gpu.mem_total_mb / 1024.0),
+                    9.5,
+                    FontRole::Mono,
+                    theme.text_muted,
+                );
+            }
+        } else {
+            c.fill_rounded_rect(14.0, 36.0, 152.0, 94.0, 10.0, theme.card_fill);
+            c.stroke_rounded_rect(14.0, 36.0, 152.0, 94.0, 10.0, 0.8, theme.card_border);
+            c.draw_text(26.0, 56.0, "CPU USAGE", 10.0, FontRole::Display, theme.accent_primary);
+            c.draw_text(
+                24.0,
+                102.0,
+                &format!("{:.0}%", snap.cpu.clamp(0.0, 100.0)),
+                44.0,
+                FontRole::Display,
+                theme.text_primary,
+            );
+            if snap.cpu_freq_mhz > 0.0 {
+                c.draw_text(
+                    26.0,
+                    121.0,
+                    &format!("{:.2} GHz", snap.cpu_freq_mhz / 1000.0),
+                    10.5,
+                    FontRole::Mono,
+                    theme.text_muted,
+                );
+            }
+        }
+
+        // Right column: roomy Memory bar, Disk bar, Network rates
+        let rx = 178.0;
+        let rw = 236.0;
+        c.draw_text(rx, 49.0, "内存", 12.0, FontRole::Bold, theme.text_primary);
+        c.draw_text(
+            rx + 36.0,
+            49.0,
+            &format!("{:.0}%", snap.mem_pct),
+            12.0,
+            FontRole::Display,
+            theme.accent_secondary,
+        );
+        c.draw_text_right(
+            rx + rw,
+            49.0,
+            &format!("{:.1}/{:.1} GB", snap.mem_used_gb, snap.mem_total_gb),
+            10.5,
+            FontRole::Mono,
+            theme.text_muted,
+        );
+        c.draw_progress_bar(rx, 56.0, rw, 7.0, snap.mem_pct / 100.0, theme.track, theme.accent_secondary);
+
+        c.draw_text(rx, 84.0, "磁盘", 12.0, FontRole::Bold, theme.text_primary);
+        c.draw_text(
+            rx + 36.0,
+            84.0,
+            &format!("{:.0}%", snap.disk_pct),
+            12.0,
+            FontRole::Display,
+            theme.accent_ok,
+        );
+        c.draw_text_right(
+            rx + rw,
+            84.0,
+            &format!("{:.0}/{:.0} GB", snap.disk_used_gb, snap.disk_total_gb),
+            10.5,
+            FontRole::Mono,
+            theme.text_muted,
+        );
+        c.draw_progress_bar(rx, 91.0, rw, 7.0, snap.disk_pct / 100.0, theme.track, theme.accent_ok);
+
+        // Network footer pills
+        let fmt_rate = |mb: f32| {
+            if mb >= 1.0 {
+                format!("{mb:.2} MB/s")
+            } else {
+                format!("{:.1} KB/s", mb * 1024.0)
+            }
+        };
+        c.fill_rounded_rect(rx, 108.0, 114.0, 22.0, 6.0, theme.card_fill);
+        c.draw_text(rx + 8.0, 123.0, "↑", 11.0, FontRole::Bold, Rgba::rgb(248, 114, 168));
+        c.draw_text(rx + 22.0, 123.0, &fmt_rate(snap.net_up_mbs), 10.5, FontRole::Mono, theme.text_secondary);
+
+        c.fill_rounded_rect(rx + 122.0, 108.0, 114.0, 22.0, 6.0, theme.card_fill);
+        c.draw_text(rx + 130.0, 123.0, "↓", 11.0, FontRole::Bold, theme.accent_secondary);
+        c.draw_text(
+            rx + 144.0,
+            123.0,
+            &fmt_rate(snap.net_down_mbs),
+            10.5,
+            FontRole::Mono,
+            theme.text_secondary,
+        );
+        c
+    }
+
+    // ------------------------------------------------------------------ 3. Now Playing + Cover Art
+    fn render_now_playing(&self, s: &Map<String, Value>, theme: &ScreenTheme) -> Canvas2x {
+        let mut c = Canvas2x::new(Arc::clone(&self.fonts));
+        c.fill_theme_bg(theme);
+        let enable_lyrics = get_bool(s, "lyrics", true);
+        let Some(media) = self.media.snapshot() else {
+            c.draw_badge(14.0, 11.0, "NOW PLAYING", theme.track, theme.text_secondary);
+            c.fill_rounded_rect(18.0, 44.0, 74.0, 74.0, 12.0, theme.card_fill);
+            c.stroke_rounded_rect(18.0, 44.0, 74.0, 74.0, 12.0, 1.0, theme.card_border);
+            c.draw_text_center(55.0, 92.0, "♪", 36.0, FontRole::Bold, theme.text_muted);
+            c.draw_text(108.0, 74.0, "暂无媒体正在播放", 20.0, FontRole::Bold, theme.text_primary);
+            c.draw_text(
+                108.0,
+                98.0,
+                "打开音乐、视频或浏览器播放后将自动同步封面与歌词",
+                11.5,
+                FontRole::Regular,
+                theme.text_muted,
+            );
+            return c;
+        };
+
+        let playing = media.status == "Playing";
+        let pos = media.extrapolated_position();
+        let dur = (media.end - media.start).max(0.0);
+        let rel = (pos - media.start).max(0.0);
+
+        let badge_text = if playing { "NOW PLAYING" } else { "PAUSED" };
+        let badge_fill = if playing {
+            theme.accent_primary
+        } else {
+            theme.track
+        };
+        let badge_fg = if playing {
+            theme.badge_fg_dark
+        } else {
+            theme.text_secondary
+        };
+
+        // Left album art card (or monogram fallback)
+        let art_x = 14.0;
+        let art_y = 14.0;
+        let art_s = 112.0;
+        if let Some(ref cover) = media.cover {
+            c.blit_rgba_cover(cover, art_x, art_y, art_s, art_s, 12.0);
+            c.stroke_rounded_rect(art_x, art_y, art_s, art_s, 12.0, 1.0, theme.card_border);
+        } else {
+            c.fill_rounded_rect(art_x, art_y, art_s, art_s, 12.0, theme.card_fill);
+            c.stroke_rounded_rect(art_x, art_y, art_s, art_s, 12.0, 1.0, theme.card_border);
+            let sym = if playing { "♫" } else { "♪" };
+            c.draw_text_center(
+                art_x + art_s * 0.5,
+                art_y + 72.0,
+                sym,
+                46.0,
+                FontRole::Bold,
+                if playing { theme.accent_secondary } else { theme.text_muted },
+            );
+        }
+
+        // Right content area
+        let tx = 140.0;
+        let tw = 274.0;
+        c.draw_badge(tx, 14.0, badge_text, badge_fill, badge_fg);
+        let app_fit = c.fonts.ellipsize(&media.app_name.to_uppercase(), 9.5, FontRole::Mono, 110.0);
+        c.draw_text_right(414.0, 26.0, &app_fit, 9.5, FontRole::Mono, theme.text_muted);
+
+        // Animated spectrum bars
+        let t_anim = self.started_at.elapsed().as_secs_f32();
+        let bx = 354.0;
+        for i in 0..10 {
+            let amp = if playing {
+                0.3 + 0.7 * ((t_anim * (4.2 + i as f32 * 0.45) + i as f32 * 1.1).sin() * 0.5 + 0.5)
+            } else {
+                0.18
+            };
+            let bh = 3.0 + amp * 13.0;
+            c.fill_rounded_rect(
+                bx + i as f32 * 6.0,
+                60.0 - bh,
+                3.2,
+                bh,
+                1.5,
+                if playing { theme.accent_secondary } else { theme.text_muted },
+            );
+        }
+
+        let title = c.fonts.ellipsize(&media.title, 18.0, FontRole::Bold, 206.0);
+        c.draw_text(tx, 58.0, &title, 18.0, FontRole::Bold, theme.text_primary);
+
+        let sub = if !media.artist.is_empty() && !media.album.is_empty() {
+            format!("{}  ·  {}", media.artist, media.album)
+        } else if !media.artist.is_empty() {
+            media.artist.clone()
+        } else {
+            media.app_name.clone()
+        };
+        let sub_fit = c.fonts.ellipsize(&sub, 11.5, FontRole::Regular, tw);
+        c.draw_text(tx, 77.0, &sub_fit, 11.5, FontRole::Regular, theme.text_secondary);
+
+        let lyric_line = if enable_lyrics && !media.artist.is_empty() {
+            self.media.lyric_for(&media.title, &media.artist, dur, rel)
+        } else {
+            None
+        };
+        if let Some(line) = lyric_line {
+            let lf = c.fonts.ellipsize(&line, 13.5, FontRole::Bold, tw);
+            c.draw_text(
+                tx,
+                99.0,
+                &lf,
+                13.5,
+                FontRole::Bold,
+                if playing { theme.accent_secondary } else { theme.text_secondary },
+            );
+        } else if !media.artist.is_empty() && enable_lyrics {
+            c.draw_text(tx, 98.0, "正在同步歌词…", 11.0, FontRole::Regular, theme.text_muted);
+        } else {
+            c.draw_text(tx, 98.0, "无同步歌词元数据", 11.0, FontRole::Regular, theme.text_muted);
+        }
+
+        // Progress bar
+        let frac = if media.end > 0.0 {
+            (pos / media.end).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        c.draw_progress_bar(
+            tx,
+            111.0,
+            tw,
+            5.0,
+            frac,
+            theme.track,
+            if playing { theme.accent_secondary } else { theme.text_muted },
+        );
+        let fmt_t = |sec: f64| {
+            let v = sec.max(0.0) as u64;
+            format!("{}:{:02}", v / 60, v % 60)
+        };
+        c.draw_text(tx, 128.0, &fmt_t(pos), 9.5, FontRole::Mono, theme.text_muted);
+        if media.end > 0.0 {
+            c.draw_text_right(414.0, 128.0, &fmt_t(media.end), 9.5, FontRole::Mono, theme.text_muted);
+        }
+        c
+    }
+
+    // ------------------------------------------------------------------ 4. Focus Timer
+    fn render_focus(&self, page_id: &str, s: &Map<String, Value>, theme: &ScreenTheme) -> Canvas2x {
+        let mut c = Canvas2x::new(Arc::clone(&self.fonts));
+        c.fill_theme_bg(theme);
+        let focus_sec = get_f64(s, "focus_minutes", 25.0).max(1.0) * 60.0;
+        let break_sec = get_f64(s, "break_minutes", 5.0).max(0.0) * 60.0;
+        let task = get_str(s, "task", "专注工作");
+
+        let (elapsed, paused) = {
+            let mut map = self.focus_map.lock().unwrap();
+            let st = map.entry(page_id.to_string()).or_default();
+            (st.elapsed(), st.paused)
+        };
+        let cycle = (focus_sec + break_sec).max(1.0);
+        let round = (elapsed / cycle).floor() as u32 + 1;
+        let inside = elapsed % cycle;
+        let is_focus = break_sec == 0.0 || inside < focus_sec;
+        let total = if is_focus { focus_sec } else { break_sec };
+        let remaining = if is_focus {
+            (focus_sec - inside).max(0.0)
+        } else {
+            (cycle - inside).max(0.0)
+        };
+        let ratio = (1.0 - remaining / total).clamp(0.0, 1.0) as f32;
+
+        let (badge, accent, hint) = if paused {
+            ("PAUSED", theme.text_muted, "已暂停 · 点击继续")
+        } else if is_focus {
+            ("FOCUS MODE", theme.accent_primary, "保持专注，推进当下")
+        } else {
+            ("BREAK TIME", theme.accent_ok, "起身活动，放松眼睛")
+        };
+
+        c.draw_badge(14.0, 11.0, badge, accent, theme.badge_fg_dark);
+        c.draw_text_right(
+            414.0,
+            24.0,
+            &format!("ROUND {round:02}"),
+            11.0,
+            FontRole::Mono,
+            theme.text_secondary,
+        );
+
+        let rem_i = remaining.round() as u64;
+        let clock_str = format!("{:02}:{:02}", rem_i / 60, rem_i % 60);
+        c.draw_text(
+            18.0,
+            96.0,
+            &clock_str,
+            66.0,
+            FontRole::Display,
+            if paused { theme.text_secondary } else { theme.text_primary },
+        );
+        c.draw_text(20.0, 122.0, hint, 11.5, FontRole::Regular, theme.text_muted);
+        let task_fit = c.fonts.ellipsize(&format!("· {task}"), 13.0, FontRole::Bold, 175.0);
+        c.draw_text(142.0, 122.0, &task_fit, 13.0, FontRole::Bold, theme.text_secondary);
+
+        // Smooth 2× circular ring on right
+        let cx = 358.0;
+        let cy = 74.0;
+        let r = 38.0;
+        c.stroke_circle(cx, cy, r, 7.5, theme.track);
+        c.draw_arc(cx, cy, r, -90.0, ratio * 360.0, 7.5, accent);
+        let pct_str = format!("{:.0}%", ratio * 100.0);
+        c.draw_text_center(cx, cy + 7.0, &pct_str, 18.0, FontRole::Display, theme.text_primary);
+        c
+    }
+
+    // ------------------------------------------------------------------ 5. Countdown
+    fn render_countdown(&self, s: &Map<String, Value>, theme: &ScreenTheme) -> Canvas2x {
+        let mut c = Canvas2x::new(Arc::clone(&self.fonts));
+        c.fill_theme_bg(theme);
+        let title = get_str(s, "title", "跨年倒计时");
+        let target_str = get_str(s, "target", "2027-01-01 00:00");
+        let done_text = get_str(s, "done_text", "目标时刻已到达");
+        let accent = parse_hex_color(&get_str(s, "accent", "#ff7a1a"), theme.accent_primary);
+
+        c.draw_badge(14.0, 11.0, "COUNTDOWN", accent, theme.badge_fg_dark);
+        c.draw_text_right(414.0, 24.0, &target_str, 10.5, FontRole::Mono, theme.text_muted);
+        let t_fit = c.fonts.ellipsize(&title, 18.0, FontRole::Bold, 396.0);
+        c.draw_text(16.0, 56.0, &t_fit, 18.0, FontRole::Bold, theme.text_primary);
+
+        let now = Local::now().naive_local();
+        let target = NaiveDateTime::parse_from_str(&target_str, "%Y-%m-%d %H:%M")
+            .or_else(|_| NaiveDateTime::parse_from_str(&target_str, "%Y-%m-%d %H:%M:%S"))
+            .or_else(|_| {
+                chrono::NaiveDate::parse_from_str(&target_str, "%Y-%m-%d")
+                    .map(|d| d.and_hms_opt(0, 0, 0).unwrap())
+            });
+
+        if let Ok(tgt) = target {
+            let diff = tgt.signed_duration_since(now).num_seconds();
+            if diff <= 0 {
+                c.draw_text(16.0, 106.0, &done_text, 28.0, FontRole::Bold, theme.accent_ok);
+            } else {
+                let d = diff / 86400;
+                let h = (diff % 86400) / 3600;
+                let m = (diff % 3600) / 60;
+                let sec = diff % 60;
+                let items = [(d, "天"), (h, "时"), (m, "分"), (sec, "秒")];
+                for (i, (val, unit)) in items.iter().enumerate() {
+                    let x = 16.0 + i as f32 * 101.0;
+                    c.fill_rounded_rect(x, 68.0, 92.0, 58.0, 9.0, theme.card_fill);
+                    c.stroke_rounded_rect(x, 68.0, 92.0, 58.0, 9.0, 0.8, theme.card_border);
+                    c.draw_text_center(
+                        x + 46.0,
+                        105.0,
+                        &format!("{val:02}"),
+                        30.0,
+                        FontRole::Display,
+                        if i == 0 { accent } else { theme.text_primary },
+                    );
+                    c.draw_text_center(x + 46.0, 121.0, unit, 10.0, FontRole::Regular, theme.text_muted);
+                }
+            }
+        } else {
+            c.draw_text(16.0, 102.0, "时间格式应为 YYYY-MM-DD HH:MM", 16.0, FontRole::Regular, theme.accent_danger);
+        }
+        c
+    }
+
+    // ------------------------------------------------------------------ 6. Ticker
+    fn render_ticker(&self, s: &Map<String, Value>, theme: &ScreenTheme) -> Canvas2x {
+        let mut c = Canvas2x::new(Arc::clone(&self.fonts));
+        c.fill_theme_bg(theme);
+        let text = get_str(s, "text", "LUMASYNC STUDIO v3").replace('\n', "   ·   ");
+        let size = get_f64(s, "size", 34.0).clamp(18.0, 64.0) as f32;
+        let speed = get_f64(s, "speed", 36.0).clamp(8.0, 160.0) as f32;
+        let accent = parse_hex_color(&get_str(s, "accent", "#ff7a1a"), theme.accent_primary);
+
+        let tw = c.fonts.measure(&text, size, FontRole::Bold);
+        let span = tw + 460.0;
+        let t = self.started_at.elapsed().as_secs_f32();
+        let x = 428.0 - ((t * speed) % span);
+        c.draw_line(0.0, 112.0, 428.0, 112.0, 1.0, theme.divider);
+        c.fill_rounded_rect(x - 16.0, 56.0, 8.0, 26.0, 3.0, accent);
+        c.draw_text(x, 82.0, &text, size, FontRole::Bold, theme.text_primary);
+        c
+    }
+
+    // ------------------------------------------------------------------ 7. Custom Card
+    fn render_custom_card(&self, s: &Map<String, Value>, theme: &ScreenTheme) -> Canvas2x {
+        let mut c = Canvas2x::new(Arc::clone(&self.fonts));
+        c.fill_theme_bg(theme);
+        let badge = get_str(s, "badge", "STUDIO CARD");
+        let title = get_str(s, "title", "保持专注，享受创造");
+        let sub = get_str(s, "subtitle", "Lumasync Studio · 工业极简桌面副屏");
+        let accent = parse_hex_color(&get_str(s, "accent", "#38d9ff"), theme.accent_secondary);
+
+        c.fill_rect(0.0, 0.0, 5.0, 140.0, accent);
+        c.draw_badge(18.0, 14.0, &badge, accent, theme.badge_fg_dark);
+        let t_fit = c.fonts.ellipsize(&title, 28.0, FontRole::Bold, 390.0);
+        c.draw_text(18.0, 78.0, &t_fit, 28.0, FontRole::Bold, theme.text_primary);
+        let sub_lines = c.fonts.wrap(&sub, 13.5, FontRole::Regular, 390.0, 2);
+        let mut y = 106.0;
+        for line in sub_lines {
+            c.draw_text(18.0, y, &line, 13.5, FontRole::Regular, theme.text_secondary);
+            y += 18.0;
+        }
+        c
+    }
+
+    // ------------------------------------------------------------------ 8. Gallery
+    fn render_gallery(&self, s: &Map<String, Value>, theme: &ScreenTheme) -> Canvas2x {
+        let mut c = Canvas2x::new(Arc::clone(&self.fonts));
+        c.fill_theme_bg(theme);
+        let raw_path = get_str(s, "path", "demo_poster.png");
+        let interval = get_f64(s, "interval", 5.0).max(1.0);
+        let fit = get_str(s, "fit", "cover");
+
+        let p = {
+            let candidate = PathBuf::from(&raw_path);
+            if candidate.is_absolute() {
+                candidate
+            } else {
+                app_root().join(candidate)
+            }
+        };
+
+        let chosen_img: Option<RgbaImage> = (|| {
+            let mut cache = self.gallery_cache.lock().ok()?;
+            let entry = cache.entry(p.to_string_lossy().to_string()).or_insert_with(|| {
+                let mut files = Vec::new();
+                if p.is_file() {
+                    files.push(p.clone());
+                } else if p.is_dir() {
+                    if let Ok(rd) = std::fs::read_dir(&p) {
+                        for e in rd.flatten() {
+                            let fp = e.path();
+                            if let Some(ext) = fp.extension().and_then(|x| x.to_str()) {
+                                if ["png", "jpg", "jpeg", "webp", "bmp", "gif"]
+                                    .contains(&ext.to_ascii_lowercase().as_str())
+                                {
+                                    files.push(fp);
+                                }
+                            }
+                        }
+                    }
+                    files.sort();
+                }
+                (files, HashMap::new())
+            });
+            if entry.0.is_empty() {
+                return None;
+            }
+            let idx = ((self.started_at.elapsed().as_secs_f64() / interval) as usize) % entry.0.len();
+            let target = entry.0[idx].clone();
+            if let Some(img) = entry.1.get(&target) {
+                return Some(img.clone());
+            }
+            let loaded = image::open(&target).ok()?.to_rgba8();
+            if entry.1.len() < 16 {
+                entry.1.insert(target, loaded.clone());
+            }
+            Some(loaded)
+        })();
+
+        if let Some(ref img) = chosen_img {
+            if fit == "contain" {
+                c.blit_rgba_contain(img, 0.0, 0.0, 428.0, 140.0, 0.0);
+            } else {
+                c.blit_rgba_cover(img, 0.0, 0.0, 428.0, 140.0, 0.0);
+            }
+        } else {
+            return render_error_card(
+                Arc::clone(&self.fonts),
+                theme,
+                &format!("找不到可用图片：{raw_path}"),
+                "相册路径无效",
+            );
+        }
+        c
+    }
+
+    // ------------------------------------------------------------------ External Plugin Bridge
+    fn render_external(
+        &self,
+        type_id: &str,
+        page_id: &str,
+        settings: &Map<String, Value>,
+        theme: &ScreenTheme,
+    ) -> Canvas2x {
+        let manifest = self
+            .ext_manifests
+            .lock()
+            .ok()
+            .and_then(|g| g.get(type_id).cloned());
+        let Some(m) = manifest else {
+            return render_error_card(
+                Arc::clone(&self.fonts),
+                theme,
+                &format!("未找到内容程序：{type_id}"),
+                "插件未加载",
+            );
+        };
+
+        let mut should_spawn = false;
+        let cached = {
+            if let Ok(mut map) = self.ext_cache.lock() {
+                let e = map.entry(page_id.to_string()).or_insert_with(|| ExtEntry {
+                    last_spawn: Instant::now() - Duration::from_secs(60),
+                    busy: false,
+                    result: None,
+                });
+                if !e.busy && e.last_spawn.elapsed().as_secs_f64() >= m.refresh_interval.max(0.5) {
+                    e.busy = true;
+                    e.last_spawn = Instant::now();
+                    should_spawn = true;
+                }
+                match &e.result {
+                    Some(ExtResult::Png(img)) => Some(ExtResult::Png(img.clone())),
+                    Some(ExtResult::Card { badge, title, body, accent }) => Some(ExtResult::Card {
+                        badge: badge.clone(),
+                        title: title.clone(),
+                        body: body.clone(),
+                        accent: accent.clone(),
+                    }),
+                    Some(ExtResult::Error(s)) => Some(ExtResult::Error(s.clone())),
+                    None => None,
+                }
+            } else {
+                None
+            }
+        };
+
+        if should_spawn {
+            let ext_cache = Arc::clone(&self.ext_cache);
+            let pid = page_id.to_string();
+            let settings_json = serde_json::to_string(settings).unwrap_or_else(|_| "{}".into());
+            std::thread::Builder::new()
+                .name("lumasync-ext-plugin".into())
+                .spawn(move || {
+                    let res = run_external_command(&m.command, &m.output, &settings_json);
+                    if let Ok(mut map) = ext_cache.lock() {
+                        if let Some(e) = map.get_mut(&pid) {
+                            e.busy = false;
+                            e.result = Some(res);
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        match cached {
+            Some(ExtResult::Png(img)) => {
+                let mut c = Canvas2x::new(Arc::clone(&self.fonts));
+                c.fill_theme_bg(theme);
+                c.blit_rgba_cover(&img, 0.0, 0.0, 428.0, 140.0, 0.0);
+                c
+            }
+            Some(ExtResult::Card { badge, title, body, accent }) => {
+                render_notification_card(Arc::clone(&self.fonts), theme, &title, &body, &badge, &accent)
+            }
+            Some(ExtResult::Error(err)) => {
+                render_error_card(Arc::clone(&self.fonts), theme, &err, &m.name)
+            }
+            None => render_notification_card(
+                Arc::clone(&self.fonts),
+                theme,
+                &m.name,
+                "外部插件首次加载中…",
+                "PLUGIN",
+                "#38d9ff",
+            ),
+        }
+    }
+}
+
+fn run_external_command(cmd_line: &str, output_mode: &str, stdin_json: &str) -> ExtResult {
+    let mut parts = cmd_line.split_whitespace();
+    let Some(program) = parts.next() else {
+        return ExtResult::Error("命令为空".into());
+    };
+    let args: Vec<&str> = parts.collect();
+    let mut child = match Command::new(program)
+        .args(args)
+        .current_dir(app_root())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return ExtResult::Error(format!("启动失败: {e}")),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_json.as_bytes());
+    }
+    let out = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => return ExtResult::Error(format!("等待输出失败: {e}")),
+    };
+    if !out.status.success() {
+        return ExtResult::Error(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    if output_mode.eq_ignore_ascii_case("png") {
+        match image::load_from_memory(&out.stdout) {
+            Ok(img) => ExtResult::Png(img.to_rgba8()),
+            Err(e) => ExtResult::Error(format!("PNG 解析失败: {e}")),
+        }
+    } else {
+        match serde_json::from_slice::<Value>(&out.stdout) {
+            Ok(v) => ExtResult::Card {
+                badge: v.get("badge").and_then(|x| x.as_str()).unwrap_or("PLUGIN").into(),
+                title: v.get("title").and_then(|x| x.as_str()).unwrap_or("外部插件").into(),
+                body: v.get("body").and_then(|x| x.as_str()).unwrap_or("").into(),
+                accent: v.get("accent").and_then(|x| x.as_str()).unwrap_or("#38d9ff").into(),
+            },
+            Err(e) => ExtResult::Error(format!("JSON 解析失败: {e}")),
+        }
+    }
+}
+
+fn get_str(s: &Map<String, Value>, key: &str, default: &str) -> String {
+    s.get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or(default)
+        .to_string()
+}
+
+fn get_bool(s: &Map<String, Value>, key: &str, default: bool) -> bool {
+    s.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn get_f64(s: &Map<String, Value>, key: &str, default: f64) -> f64 {
+    s.get(key)
+        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|x| x.parse().ok())))
+        .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_builtin_programs_render_cleanly() {
+        let ctx = RenderContext::new("sans".into());
+        let theme = ScreenTheme::from_id("industrial", "");
+        for schema in builtin_schemas() {
+            let mut settings = Map::new();
+            for f in &schema.fields {
+                settings.insert(f.key.clone(), f.default.clone());
+            }
+            let page = ProfilePage {
+                id: format!("t_{}", schema.type_id),
+                name: schema.name.clone(),
+                program: schema.type_id.clone(),
+                duration: 8.0,
+                enabled: true,
+                settings,
+            };
+            let canvas = ctx.render_page(&page, &theme);
+            let rgb = canvas.to_rgb888();
+            assert_eq!(rgb.len(), 428 * 140 * 3, "{}", schema.type_id);
+        }
+    }
+}

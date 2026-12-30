@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lumasync Studio — 小屏内容工坊</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header / Toolbar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">
+          <span>L</span>
+          <i class="brand-dot"></i>
+        </div>
+        <div class="brand-text">
+          <h1>LUMASYNC STUDIO</h1>
+          <p>小屏内容工坊 · Rust / 2× 矢量渲染</p>
+        </div>
+      </div>
+
+      <div class="toolbar-controls">
+        <div class="control-group">
+          <span class="group-label">方案</span>
+          <select id="profileSelect" class="select-input"></select>
+          <button id="saveProfileBtn" class="btn btn-ghost" title="保存方案 (Ctrl+S)">保存</button>
+          <button id="saveAsBtn" class="btn btn-ghost">另存</button>
+        </div>
+
+        <button id="rescanBtn" class="btn btn-ghost" title="重新扫描 my_plugins/ 外部插件">↻ 重扫插件</button>
+        <button id="openPluginDirBtn" class="btn btn-ghost" title="打开外部插件目录">插件目录</button>
+        <button id="openSettingsBtn" class="btn btn-ghost" title="托盘、护屏与本地 API 设置">⚙ 设置</button>
+
+        <label class="autostart-pill" title="开机静默启动并自动接管小屏">
+          <input id="autostartToggle" type="checkbox" />
+          <span class="pill-switch"></span>
+          <span class="pill-label">开机自启</span>
+          <span id="autostartBadge" class="pill-state">关闭</span>
+        </label>
+      </div>
+
+      <div class="conn-chip" id="connChip">
+        <span class="status-led" id="connLed"></span>
+        <div>
+          <div class="conn-title" id="connTitle">待机 · 串口未占用</div>
+          <div class="conn-sub" id="connSub">自动检测 1A86:FE0C</div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main 3-column workspace -->
+    <main class="workspace">
+      <!-- Left: Card Playlist -->
+      <aside class="panel sidebar">
+        <div class="panel-head">
+          <div>
+            <h2>播放列表</h2>
+            <p>拖拽排序 · 轮播中热更新</p>
+          </div>
+          <span id="playlistSummary" class="mono-pill">0 页</span>
+        </div>
+
+        <div id="playlistContainer" class="playlist"></div>
+
+        <div class="sidebar-foot">
+          <button id="addPageBtn" class="btn btn-accent flex-1">＋ 添加内容</button>
+          <button id="deletePageBtn" class="btn btn-danger" title="删除当前页">删除</button>
+        </div>
+      </aside>
+
+      <!-- Center: Hardware Preview & Transport -->
+      <section class="stage">
+        <div class="stage-head">
+          <div class="stage-title">
+            <h2>实时硬件预览</h2>
+            <span id="previewMeta" class="mono-meta">428×140 · 2× 抗锯齿</span>
+          </div>
+          <div class="quick-pills">
+            <span class="pill-group-label">主题</span>
+            <div id="themePills" class="segmented"></div>
+            <span class="pill-group-label">时钟</span>
+            <div id="fontPills" class="segmented">
+              <button data-font="sans" class="seg-btn">几何</button>
+              <button data-font="mono" class="seg-btn">等宽</button>
+              <button data-font="flip" class="seg-btn">翻页</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- CNC Hardware Bezel Mockup -->
+        <div class="hardware-stage">
+          <div class="ambient-glow" id="ambientGlow"></div>
+          <div class="hardware-bezel">
+            <div class="bezel-top">
+              <span class="bezel-brand">LUMASYNC · D10</span>
+              <span class="bezel-spec" id="bezelSpec">100% · 428×140 RGB565</span>
+            </div>
+            <div class="screen-glass">
+              <img id="previewImg" alt="小屏实时预览" />
+              <div class="screen-sheen"></div>
+            </div>
+            <div class="bezel-bottom">
+              <span class="bezel-led" id="bezelLed"></span>
+              <span id="activeBroadcastLabel">未在广播 · 当前仅在本窗口预览</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Contextual Focus Timer Controls -->
+        <div id="focusBar" class="focus-bar hidden">
+          <span class="focus-bar-label">番茄钟快捷控制</span>
+          <button data-focus="toggle_pause" class="btn btn-subtle">⏯ 暂停 / 继续</button>
+          <button data-focus="reset" class="btn btn-subtle">↺ 重置</button>
+          <button data-focus="skip" class="btn btn-subtle">⏭ 跳过阶段</button>
+        </div>
+
+        <!-- Transport Deck -->
+        <div class="transport-deck">
+          <div class="transport-row">
+            <button id="toggleRunBtn" class="btn btn-primary btn-lg">▶ 开始轮播到小屏</button>
+            <button id="pushOnceBtn" class="btn btn-cyan">单页上屏</button>
+            <button id="pushPosterBtn" class="btn btn-ghost">恢复海报</button>
+
+            <div class="spacer"></div>
+
+            <div class="control-group">
+              <span class="group-label">串口</span>
+              <select id="portSelect" class="select-input select-sm"></select>
+              <button id="refreshPortsBtn" class="btn btn-ghost btn-icon" title="刷新串口">↻</button>
+            </div>
+          </div>
+
+          <div class="transport-row nav-row">
+            <div class="nav-cluster">
+              <button id="prevPageBtn" class="btn btn-subtle">⏮ 上一页</button>
+              <button id="nextPageBtn" class="btn btn-subtle">⏭ 下一页</button>
+              <button id="lockPageBtn" class="btn btn-subtle">🔓 锁定当前页</button>
+            </div>
+
+            <div class="brightness-cluster">
+              <span class="group-label">亮度</span>
+              <input id="brightnessSlider" type="range" min="0" max="100" value="100" class="range-slider" />
+              <span id="brightnessValue" class="mono-pill">100%</span>
+              <button id="applyBrightnessBtn" class="btn btn-subtle">应用</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: Schema Inspector -->
+      <aside class="panel inspector">
+        <div class="panel-head">
+          <div>
+            <h2>内容设置</h2>
+            <p id="inspectorDesc">选择左侧页面编辑参数</p>
+          </div>
+          <span id="inspectorType" class="type-chip">clock_weather</span>
+        </div>
+
+        <div class="inspector-meta">
+          <div class="field-row two-col">
+            <label class="field">
+              <span>页面名称</span>
+              <input id="pageNameInput" type="text" class="text-input" />
+            </label>
+            <label class="field narrow">
+              <span>停留(秒)</span>
+              <input id="pageDurationInput" type="number" min="0.5" step="0.5" class="text-input" />
+            </label>
+          </div>
+          <label class="switch-row">
+            <input id="pageEnabledInput" type="checkbox" />
+            <span class="pill-switch"></span>
+            <span>启用此页参与轮播</span>
+          </label>
+        </div>
+
+        <div class="divider"></div>
+
+        <div id="inspectorForm" class="inspector-form"></div>
+
+        <div class="inspector-foot">
+          <button id="applyChangesBtn" class="btn btn-cyan btn-block">✓ 应用更改并热更新</button>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Bottom Status Bar -->
+    <footer class="statusbar">
+      <div id="statusMsg" class="status-msg">就绪</div>
+      <div class="status-right">
+        <span id="dirtyBadge" class="dirty-badge hidden">● 未保存更改</span>
+        <span id="statsText" class="mono-meta">Rust v3.0 · API :18428</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Add Program Catalog Modal -->
+  <div id="addModal" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-head">
+        <div>
+          <h3>添加内容程序</h3>
+          <p>内置 8 大 2× 矢量程序，并支持 my_plugins/ 外部 JSON/PNG 插件</p>
+        </div>
+        <button data-close="addModal" class="btn btn-ghost btn-icon">✕</button>
+      </div>
+      <div class="catalog-body">
+        <div id="catalogList" class="catalog-list"></div>
+        <div id="catalogDetail" class="catalog-detail"></div>
+      </div>
+      <div class="modal-foot">
+        <button data-close="addModal" class="btn btn-ghost">取消</button>
+        <button id="confirmAddBtn" class="btn btn-accent">添加到播放列表</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <div>
+          <h3>偏好设置</h3>
+          <p>真低内存托盘常驻、锁屏/夜间护屏与本机 HTTP 推送 API</p>
+        </div>
+        <button data-close="settingsModal" class="btn btn-ghost btn-icon">✕</button>
+      </div>
+      <div class="settings-body">
+        <div class="settings-section">
+          <h4>启动与系统托盘</h4>
+          <label class="switch-row"><input id="setMinTray" type="checkbox" /><span class="pill-switch"></span><span>关闭窗口时销毁界面只留纯 Rust 托盘（极低内存）</span></label>
+          <label class="switch-row"><input id="setStartMin" type="checkbox" /><span class="pill-switch"></span><span>开机自启时静默隐藏到托盘 (--minimized)</span></label>
+          <label class="switch-row"><input id="setAutoBroadcast" type="checkbox" /><span class="pill-switch"></span><span>开机自启时自动开始轮播 (--autostart-broadcast)</span></label>
+        </div>
+
+        <div class="settings-section">
+          <h4>锁屏与夜间护屏</h4>
+          <label class="switch-row"><input id="setLockDim" type="checkbox" /><span class="pill-switch"></span><span>Windows 锁屏时自动保护小屏</span></label>
+          <div class="inline-fields">
+            <label>动作 <select id="setLockAction" class="select-input select-sm"><option value="blank">熄屏 (0x0F)</option><option value="dim">降亮</option></select></label>
+            <label>降亮 % <input id="setLockBright" type="number" min="0" max="100" class="text-input num-sm" /></label>
+          </div>
+          <div class="inline-fields">
+            <label>空闲降亮(分钟,0关) <input id="setIdleMin" type="number" min="0" max="1440" class="text-input num-sm" /></label>
+            <label>亮度 % <input id="setIdleBright" type="number" min="0" max="100" class="text-input num-sm" /></label>
+          </div>
+          <label class="switch-row"><input id="setNightEnabled" type="checkbox" /><span class="pill-switch"></span><span>启用夜间定时降亮</span></label>
+          <div class="inline-fields">
+            <label>开始 <input id="setNightStart" type="text" class="text-input num-sm" placeholder="23:00" /></label>
+            <label>结束 <input id="setNightEnd" type="text" class="text-input num-sm" placeholder="07:00" /></label>
+            <label>亮度 % <input id="setNightBright" type="number" min="0" max="100" class="text-input num-sm" /></label>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <h4>壁纸主题</h4>
+          <div class="inline-fields">
+            <input id="setWallpaper" type="text" class="text-input flex-1" placeholder="选择自定义壁纸图片路径（壁纸主题使用）" />
+            <button id="pickWallpaperBtn" class="btn btn-subtle">浏览</button>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <h4>本机 HTTP 推送 API (127.0.0.1)</h4>
+          <label class="switch-row"><input id="setApiEnabled" type="checkbox" /><span class="pill-switch"></span><span>开启 /api/status、/api/notify、/api/frame 等本机接口</span></label>
+          <div class="inline-fields">
+            <label>端口 <input id="setApiPort" type="number" min="1024" max="65535" class="text-input num-sm" /></label>
+            <div class="spacer"></div>
+            <button id="testNotifyBtn" class="btn btn-subtle">测试通知插播</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button data-close="settingsModal" class="btn btn-ghost">取消</button>
+        <button id="saveSettingsBtn" class="btn btn-cyan">保存并生效</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Autostart Blocked Modal (Huorong / WinError 5) -->
+  <div id="autostartModal" class="modal-backdrop hidden">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <div>
+          <h3 class="text-orange">注册表启动项写入被拦截</h3>
+          <p>安全防护软件（如火绒）可能拦截了未签名程序</p>
+        </div>
+        <button data-close="autostartModal" class="btn btn-ghost btn-icon">✕</button>
+      </div>
+      <div class="blocked-body">
+        <p id="autostartErrText" class="err-box"></p>
+        <p>你可以选择以下任一方式完成开机自启：</p>
+        <ul>
+          <li>在火绒「防护日志 / 信任区」放行 <code>LumasyncStudio.exe</code> 后重试；</li>
+          <li>改用 Windows「启动」文件夹快捷方式（<code>LumasyncStudio.lnk</code>）；</li>
+          <li>手动打开启动文件夹放置快捷方式。</li>
+        </ul>
+      </div>
+      <div class="modal-foot">
+        <button id="useStartupFolderBtn" class="btn btn-cyan">使用启动文件夹快捷方式</button>
+        <button id="openStartupFolderBtn" class="btn btn-ghost">打开启动文件夹</button>
+        <button data-close="autostartModal" class="btn btn-ghost">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

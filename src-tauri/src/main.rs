@@ -1,0 +1,871 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod autostart;
+mod broadcaster;
+mod canvas;
+mod local_api;
+mod power_guard;
+mod programs;
+mod protocol;
+mod settings;
+mod telemetry;
+mod theme;
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use broadcaster::{spawn_broadcaster, BroadcastCmd, BroadcastHandle, BroadcastStatus};
+use canvas::{render_error_card, render_notification_card};
+use local_api::{start_api_server, ApiCommand, ApiServerHandle};
+use programs::{builtin_schemas, ProgramSchema, RenderContext};
+use protocol::{list_ports, LumasyncScreen, PortInfo};
+use serde::Serialize;
+use serde_json::{json, Value};
+use settings::{
+    app_root, list_profile_stems, settings_path, user_plugins_dir, AppSettings, Profile,
+    ProfilePage,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::image::Image as TauriImage;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use theme::{theme_catalog, ScreenTheme, ThemeMeta};
+
+struct AppState {
+    settings: Arc<Mutex<AppSettings>>,
+    profile: Arc<Mutex<Profile>>,
+    profile_stem: Arc<Mutex<String>>,
+    ctx: Arc<RenderContext>,
+    broadcast: Arc<Mutex<Option<BroadcastHandle>>>,
+    broadcast_status: Arc<Mutex<BroadcastStatus>>,
+    api_server: Arc<Mutex<Option<ApiServerHandle>>>,
+    quit_requested: Arc<AtomicBool>,
+}
+
+impl AppState {
+    fn current_settings(&self) -> AppSettings {
+        self.settings.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn current_profile(&self) -> Profile {
+        self.profile.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn current_theme(&self) -> ScreenTheme {
+        let s = self.current_settings();
+        ScreenTheme::from_id(&s.theme, &s.wallpaper_path)
+    }
+
+    fn start_broadcast_inner(&self, explicit_port: Option<String>) {
+        let mut guard = self.broadcast.lock().unwrap();
+        if guard.is_some() {
+            return;
+        }
+        let prof = self.current_profile();
+        let set = self.current_settings();
+        let port = explicit_port.or_else(|| {
+            if set.port.trim().is_empty() {
+                None
+            } else {
+                Some(set.port.clone())
+            }
+        });
+        let handle = spawn_broadcaster(
+            prof,
+            set,
+            Arc::clone(&self.ctx),
+            port,
+            Arc::clone(&self.broadcast_status),
+        );
+        *guard = Some(handle);
+    }
+
+    fn stop_broadcast_inner(&self) {
+        let handle = self.broadcast.lock().unwrap().take();
+        if let Some(h) = handle {
+            h.stop();
+        }
+    }
+
+    fn restart_api(&self) {
+        let old = self.api_server.lock().unwrap().take();
+        if let Some(srv) = old {
+            srv.stop();
+        }
+        let s = self.current_settings();
+        if !s.local_api_enabled {
+            return;
+        }
+        let bcast = Arc::clone(&self.broadcast);
+        let bstatus = Arc::clone(&self.broadcast_status);
+        let settings_ref = Arc::clone(&self.settings);
+        let profile_ref = Arc::clone(&self.profile);
+        let ctx_ref = Arc::clone(&self.ctx);
+        let on_cmd = move |cmd: ApiCommand| match cmd {
+            ApiCommand::Notify {
+                title,
+                body,
+                badge,
+                accent,
+                duration,
+            } => {
+                if let Some(ref h) = *bcast.lock().unwrap() {
+                    h.send(BroadcastCmd::Notify {
+                        title,
+                        body,
+                        badge,
+                        accent,
+                        duration_sec: duration,
+                    });
+                }
+            }
+            ApiCommand::PushImage { image, duration } => {
+                if let Some(ref h) = *bcast.lock().unwrap() {
+                    h.send(BroadcastCmd::PushImage {
+                        image,
+                        duration_sec: duration,
+                    });
+                }
+            }
+            ApiCommand::SetBrightness(val) => {
+                if let Ok(mut p) = profile_ref.lock() {
+                    p.brightness = val;
+                }
+                if let Some(ref h) = *bcast.lock().unwrap() {
+                    h.send(BroadcastCmd::SetBrightness(val));
+                }
+            }
+            ApiCommand::Page { action, index } => {
+                if let Some(ref h) = *bcast.lock().unwrap() {
+                    match action.as_str() {
+                        "next" => h.send(BroadcastCmd::NextPage),
+                        "prev" => h.send(BroadcastCmd::PrevPage),
+                        "lock" => h.send(BroadcastCmd::SetLock(true)),
+                        "unlock" => h.send(BroadcastCmd::SetLock(false)),
+                        "toggle_lock" => {
+                            let cur = bstatus.lock().map(|g| g.locked).unwrap_or(false);
+                            h.send(BroadcastCmd::SetLock(!cur));
+                        }
+                        "select" => {
+                            if let Some(i) = index {
+                                h.send(BroadcastCmd::SelectPage(i));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ApiCommand::Broadcast(action) => match action.as_str() {
+                "start" => {
+                    let mut g = bcast.lock().unwrap();
+                    if g.is_none() {
+                        let p = profile_ref.lock().unwrap().clone();
+                        let st = settings_ref.lock().unwrap().clone();
+                        let port = if st.port.trim().is_empty() {
+                            None
+                        } else {
+                            Some(st.port.clone())
+                        };
+                        *g = Some(spawn_broadcaster(
+                            p,
+                            st,
+                            Arc::clone(&ctx_ref),
+                            port,
+                            Arc::clone(&bstatus),
+                        ));
+                    }
+                }
+                "stop" => {
+                    let h = bcast.lock().unwrap().take();
+                    if let Some(handle) = h {
+                        handle.stop();
+                    }
+                }
+                "toggle" => {
+                    let h = bcast.lock().unwrap().take();
+                    if let Some(handle) = h {
+                        handle.stop();
+                    } else {
+                        let p = profile_ref.lock().unwrap().clone();
+                        let st = settings_ref.lock().unwrap().clone();
+                        let port = if st.port.trim().is_empty() {
+                            None
+                        } else {
+                            Some(st.port.clone())
+                        };
+                        *bcast.lock().unwrap() = Some(spawn_broadcaster(
+                            p,
+                            st,
+                            Arc::clone(&ctx_ref),
+                            port,
+                            Arc::clone(&bstatus),
+                        ));
+                    }
+                }
+                _ => {}
+            },
+        };
+        if let Ok(srv) = start_api_server(s.local_api_port, Arc::clone(&self.broadcast_status), on_cmd) {
+            *self.api_server.lock().unwrap() = Some(srv);
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct BootstrapPayload {
+    schemas: Vec<ProgramSchema>,
+    themes: Vec<ThemeMeta>,
+    profiles: Vec<String>,
+    profile_stem: String,
+    profile: Profile,
+    settings: AppSettings,
+    ports: Vec<PortInfo>,
+    autostart: autostart::AutostartStatus,
+    status: BroadcastStatus,
+    api_port: Option<u16>,
+    app_root: String,
+}
+
+#[derive(Serialize)]
+struct PreviewPayload {
+    data_url: String,
+    accent: String,
+    refresh_ms: u64,
+}
+
+#[cfg(windows)]
+fn apply_dark_titlebar(window: &tauri::WebviewWindow) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    if let Ok(hwnd_raw) = window.hwnd() {
+        let dark: i32 = 1;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                HWND(hwnd_raw.0),
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const _ as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
+fn show_or_create_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        #[cfg(windows)]
+        apply_dark_titlebar(&win);
+        return;
+    }
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Lumasync Studio — 小屏内容工坊")
+        .inner_size(1380.0, 840.0)
+        .min_inner_size(1120.0, 700.0)
+        .center()
+        .visible(true);
+    if let Ok(win) = builder.build() {
+        #[cfg(windows)]
+        apply_dark_titlebar(&win);
+        let _ = win.set_focus();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tauri IPC commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_bootstrap(state: tauri::State<'_, AppState>) -> BootstrapPayload {
+    let s = state.current_settings();
+    let p = state.current_profile();
+    let stem = state.profile_stem.lock().unwrap().clone();
+    let api_port = state.api_server.lock().unwrap().as_ref().map(|a| a.bound_port);
+    let bstatus = state.broadcast_status.lock().unwrap().clone();
+    BootstrapPayload {
+        schemas: state.ctx.all_schemas(),
+        themes: theme_catalog(),
+        profiles: list_profile_stems(),
+        profile_stem: stem,
+        profile: p,
+        autostart: autostart::status(s.start_minimized, s.autostart_broadcast, None),
+        settings: s,
+        ports: list_ports(),
+        status: bstatus,
+        api_port,
+        app_root: app_root().to_string_lossy().to_string(),
+    }
+}
+
+#[tauri::command]
+fn get_preview_frame(state: tauri::State<'_, AppState>, page: ProfilePage) -> PreviewPayload {
+    let theme = state.current_theme();
+    let canvas = state.ctx.render_page(&page, &theme);
+    let png = canvas.to_png_bytes();
+    let accent = theme::hex_of(theme.accent_primary);
+    let refresh_ms = (state.ctx.refresh_interval_for(&page.program) * 1000.0).clamp(35.0, 1500.0) as u64;
+    PreviewPayload {
+        data_url: format!("data:image/png;base64,{}", B64.encode(png)),
+        accent,
+        refresh_ms,
+    }
+}
+
+#[tauri::command]
+fn get_page_thumbnails(state: tauri::State<'_, AppState>, pages: Vec<ProfilePage>) -> Vec<String> {
+    let theme = state.current_theme();
+    pages
+        .iter()
+        .map(|pg| {
+            let png = state.ctx.render_page(pg, &theme).to_png_1x();
+            format!("data:image/png;base64,{}", B64.encode(png))
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn get_live_status(state: tauri::State<'_, AppState>) -> BroadcastStatus {
+    state.broadcast_status.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn load_profile_cmd(state: tauri::State<'_, AppState>, stem: String) -> Result<Profile, String> {
+    let p = Profile::load(&stem)?;
+    *state.profile.lock().unwrap() = p.clone();
+    *state.profile_stem.lock().unwrap() = stem.clone();
+    {
+        let mut s = state.settings.lock().unwrap();
+        s.last_profile = stem;
+        let _ = s.save_to(&settings_path());
+    }
+    if let Some(ref h) = *state.broadcast.lock().unwrap() {
+        h.send(BroadcastCmd::UpdateProfile(p.clone()));
+    }
+    Ok(p)
+}
+
+#[tauri::command]
+fn save_profile_cmd(
+    state: tauri::State<'_, AppState>,
+    stem: String,
+    profile: Profile,
+) -> Result<Vec<String>, String> {
+    let clean = profile.save(&stem)?;
+    *state.profile.lock().unwrap() = clean.clone();
+    *state.profile_stem.lock().unwrap() = stem.clone();
+    {
+        let mut s = state.settings.lock().unwrap();
+        s.last_profile = stem;
+        let _ = s.save_to(&settings_path());
+    }
+    if let Some(ref h) = *state.broadcast.lock().unwrap() {
+        h.send(BroadcastCmd::UpdateProfile(clean));
+    }
+    Ok(list_profile_stems())
+}
+
+#[tauri::command]
+fn update_profile_live(state: tauri::State<'_, AppState>, profile: Profile) {
+    let clean = profile.normalize();
+    *state.profile.lock().unwrap() = clean.clone();
+    if let Some(ref h) = *state.broadcast.lock().unwrap() {
+        h.send(BroadcastCmd::UpdateProfile(clean));
+    }
+}
+
+#[tauri::command]
+fn start_broadcast(state: tauri::State<'_, AppState>, port: Option<String>) {
+    state.start_broadcast_inner(port);
+}
+
+#[tauri::command]
+fn stop_broadcast(state: tauri::State<'_, AppState>) {
+    state.stop_broadcast_inner();
+}
+
+#[tauri::command]
+fn set_brightness(state: tauri::State<'_, AppState>, value: u8) {
+    let v = value.min(100);
+    if let Ok(mut p) = state.profile.lock() {
+        p.brightness = v;
+    }
+    if let Some(ref h) = *state.broadcast.lock().unwrap() {
+        h.send(BroadcastCmd::SetBrightness(v));
+    }
+}
+
+#[tauri::command]
+fn push_page_once(
+    state: tauri::State<'_, AppState>,
+    page: ProfilePage,
+    brightness: u8,
+    port: Option<String>,
+) -> Result<String, String> {
+    if state.broadcast.lock().unwrap().is_some() {
+        return Err("轮播中无法执行单页推送，请先停止轮播。".into());
+    }
+    let theme = state.current_theme();
+    let rgb = state.ctx.render_page(&page, &theme).to_rgb888();
+    let mut screen = LumasyncScreen::open(port.as_deref())?;
+    let fw = screen.handshake()?;
+    screen.set_brightness(brightness.min(100))?;
+    screen.clear()?;
+    screen.push_rgb888(&rgb)?;
+    Ok(format!("已发送到 {} ({fw})", screen.port_name))
+}
+
+#[tauri::command]
+fn push_poster_once(
+    state: tauri::State<'_, AppState>,
+    brightness: u8,
+    port: Option<String>,
+) -> Result<String, String> {
+    if state.broadcast.lock().unwrap().is_some() {
+        return Err("轮播中请先停止轮播，再恢复演示海报。".into());
+    }
+    let poster_path = app_root().join("demo_poster.png");
+    let img = image::open(&poster_path)
+        .map_err(|e| format!("读取海报失败 {}: {e}", poster_path.display()))?
+        .to_rgba8();
+    let mut cv = canvas::Canvas2x::new(Arc::clone(&state.ctx.fonts));
+    cv.blit_rgba_cover(&img, 0.0, 0.0, 428.0, 140.0, 0.0);
+    let rgb = cv.to_rgb888();
+    let mut screen = LumasyncScreen::open(port.as_deref())?;
+    let fw = screen.handshake()?;
+    screen.set_brightness(brightness.min(100))?;
+    screen.clear()?;
+    screen.push_rgb888(&rgb)?;
+    Ok(format!("已恢复演示海报 ({} · {fw})", screen.port_name))
+}
+
+#[tauri::command]
+fn nav_page(state: tauri::State<'_, AppState>, direction: String) {
+    if let Some(ref h) = *state.broadcast.lock().unwrap() {
+        if direction == "prev" {
+            h.send(BroadcastCmd::PrevPage);
+        } else {
+            h.send(BroadcastCmd::NextPage);
+        }
+    }
+}
+
+#[tauri::command]
+fn set_page_lock(state: tauri::State<'_, AppState>, locked: bool) {
+    if let Some(ref h) = *state.broadcast.lock().unwrap() {
+        h.send(BroadcastCmd::SetLock(locked));
+    }
+    if let Ok(mut g) = state.broadcast_status.lock() {
+        g.locked = locked;
+    }
+}
+
+#[tauri::command]
+fn focus_action(state: tauri::State<'_, AppState>, page: ProfilePage, action: String) {
+    state.ctx.focus_action(&page, &action);
+    if let Some(ref h) = *state.broadcast.lock().unwrap() {
+        h.send(BroadcastCmd::ProgramAction {
+            page_id: page.id,
+            action,
+        });
+    }
+}
+
+#[tauri::command]
+fn send_test_notify(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    if let Some(ref h) = *state.broadcast.lock().unwrap() {
+        h.send(BroadcastCmd::Notify {
+            title: "Lumasync Studio v3".into(),
+            body: "Rust + Tauri 通知插播测试成功！".into(),
+            badge: "TEST".into(),
+            accent: "#38d9ff".into(),
+            duration_sec: 5.0,
+        });
+        Ok(())
+    } else {
+        Err("请先点击「开始轮播到小屏」后再测试通知插播。".into())
+    }
+}
+
+#[tauri::command]
+fn list_ports_cmd() -> Vec<PortInfo> {
+    list_ports()
+}
+
+#[tauri::command]
+fn rescan_plugins(state: tauri::State<'_, AppState>) -> Value {
+    let (ext_count, errors) = state.ctx.rescan_external_plugins();
+    let schemas = state.ctx.all_schemas();
+    json!({
+        "schemas": schemas,
+        "external_count": ext_count,
+        "errors": errors
+    })
+}
+
+#[tauri::command]
+fn save_app_settings_cmd(
+    state: tauri::State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<Value, String> {
+    let old = state.current_settings();
+    let saved = settings.save_to(&settings_path())?;
+    state.ctx.set_clock_font(&saved.clock_font);
+    *state.settings.lock().unwrap() = saved.clone();
+    if old.local_api_enabled != saved.local_api_enabled || old.local_api_port != saved.local_api_port
+    {
+        state.restart_api();
+    }
+    if let Some(ref h) = *state.broadcast.lock().unwrap() {
+        h.send(BroadcastCmd::UpdateSettings(saved.clone()));
+    }
+    let api_port = state.api_server.lock().unwrap().as_ref().map(|a| a.bound_port);
+    Ok(json!({
+        "settings": saved,
+        "api_port": api_port,
+        "autostart": autostart::status(saved.start_minimized, saved.autostart_broadcast, None)
+    }))
+}
+
+#[tauri::command]
+fn get_autostart_status(state: tauri::State<'_, AppState>) -> autostart::AutostartStatus {
+    let s = state.current_settings();
+    autostart::status(s.start_minimized, s.autostart_broadcast, None)
+}
+
+#[tauri::command]
+fn set_autostart(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+    method: Option<String>,
+) -> Result<autostart::AutostartStatus, autostart::AutostartError> {
+    let s = state.current_settings();
+    if enabled {
+        let m = method.unwrap_or_else(|| "registry".into());
+        autostart::enable(s.start_minimized, s.autostart_broadcast, &m)?;
+    } else {
+        autostart::disable()?;
+    }
+    Ok(autostart::status(s.start_minimized, s.autostart_broadcast, None))
+}
+
+#[tauri::command]
+fn open_plugin_dir() -> Result<(), String> {
+    let dir = user_plugins_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    std::process::Command::new("explorer.exe")
+        .arg(dir)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_startup_folder() -> Result<(), String> {
+    let dir = autostart::startup_folder();
+    let _ = std::fs::create_dir_all(&dir);
+    std::process::Command::new("explorer.exe")
+        .arg(dir)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn pick_file(title: Option<String>) -> Option<String> {
+    let mut dlg = rfd::FileDialog::new();
+    if let Some(t) = title {
+        dlg = dlg.set_title(&t);
+    }
+    dlg.pick_file().map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn pick_folder(title: Option<String>) -> Option<String> {
+    let mut dlg = rfd::FileDialog::new();
+    if let Some(t) = title {
+        dlg = dlg.set_title(&t);
+    }
+    dlg.pick_folder().map(|p| p.to_string_lossy().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Headless selftest
+// ---------------------------------------------------------------------------
+
+fn run_selftest() -> i32 {
+    let ctx = RenderContext::new("sans".into());
+    let theme = ScreenTheme::from_id("industrial", "");
+    let mut checks = Vec::new();
+    let mut all_ok = true;
+
+    for schema in builtin_schemas() {
+        let mut settings = serde_json::Map::new();
+        for f in &schema.fields {
+            settings.insert(f.key.clone(), f.default.clone());
+        }
+        let page = ProfilePage {
+            id: format!("st_{}", schema.type_id),
+            name: schema.name.clone(),
+            program: schema.type_id.clone(),
+            duration: 8.0,
+            enabled: true,
+            settings,
+        };
+        let t0 = std::time::Instant::now();
+        let rgb = ctx.render_page(&page, &theme).to_rgb888();
+        let ok = rgb.len() == 428 * 140 * 3;
+        if !ok {
+            all_ok = false;
+        }
+        checks.push(json!({
+            "type_id": schema.type_id,
+            "name": schema.name,
+            "ok": ok,
+            "size": [428, 140],
+            "render_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0
+        }));
+    }
+
+    let err_ok = render_error_card(Arc::clone(&ctx.fonts), &theme, "测试错误信息", "错误卡")
+        .to_rgb888()
+        .len()
+        == 428 * 140 * 3;
+    let notify_ok = render_notification_card(
+        Arc::clone(&ctx.fonts),
+        &theme,
+        "构建完成",
+        "Rust + Tauri v2 自检通过",
+        "BUILD",
+        "#3ee6a8",
+    )
+    .to_rgb888()
+    .len()
+        == 428 * 140 * 3;
+    let s = AppSettings::default();
+    let pg = power_guard::compute_screen_policy(100, &s, &chrono::Local::now(), Some(true), Some(0.0));
+    let power_ok = pg == (true, 0);
+    let ok = all_ok && err_ok && notify_ok && power_ok;
+
+    let report = json!({
+        "ok": ok,
+        "engine": "rust-tauri-v2",
+        "version": "3.0.0",
+        "root": app_root().to_string_lossy(),
+        "program_count": checks.len(),
+        "profiles": list_profile_stems(),
+        "error_card_ok": err_ok,
+        "notify_card_ok": notify_ok,
+        "power_guard_ok": power_ok,
+        "autostart": autostart::status(true, true, None),
+        "render_checks": checks,
+        "time": chrono::Local::now().to_rfc3339()
+    });
+    let out_path = app_root().join("studio_selftest.json");
+    let _ = std::fs::write(out_path, serde_json::to_string_pretty(&report).unwrap());
+    if ok { 0 } else { 1 }
+}
+
+fn load_tray_icon() -> TauriImage<'static> {
+    let bytes = include_bytes!("../icons/32x32.png");
+    let img = image::load_from_memory(bytes).expect("tray icon decode").to_rgba8();
+    let (w, h) = img.dimensions();
+    TauriImage::new_owned(img.into_raw(), w, h)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--selftest") {
+        std::process::exit(run_selftest());
+    }
+    let start_minimized = args.iter().any(|a| a == "--minimized");
+    let autostart_broadcast = args.iter().any(|a| a == "--autostart-broadcast");
+    let profile_arg = args
+        .windows(2)
+        .find(|w| w[0] == "--profile")
+        .map(|w| w[1].clone());
+
+    let loaded_settings = AppSettings::load_from(&settings_path());
+    let initial_stem = profile_arg.unwrap_or_else(|| loaded_settings.last_profile.clone());
+    let initial_profile = Profile::load(&initial_stem)
+        .or_else(|_| Profile::load("default"))
+        .unwrap_or_default();
+
+    let ctx = RenderContext::new(loaded_settings.clock_font.clone());
+    let broadcast_status = Arc::new(Mutex::new(BroadcastStatus {
+        brightness: initial_profile.brightness,
+        message: "待机 · 串口未占用".into(),
+        ..Default::default()
+    }));
+
+    let app_state = AppState {
+        settings: Arc::new(Mutex::new(loaded_settings)),
+        profile: Arc::new(Mutex::new(initial_profile)),
+        profile_stem: Arc::new(Mutex::new(initial_stem)),
+        ctx,
+        broadcast: Arc::new(Mutex::new(None)),
+        broadcast_status,
+        api_server: Arc::new(Mutex::new(None)),
+        quit_requested: Arc::new(AtomicBool::new(false)),
+    };
+    app_state.restart_api();
+    if autostart_broadcast {
+        app_state.start_broadcast_inner(None);
+    }
+
+    let app = tauri::Builder::default()
+        .manage(app_state)
+        .invoke_handler(tauri::generate_handler![
+            get_bootstrap,
+            get_preview_frame,
+            get_page_thumbnails,
+            get_live_status,
+            load_profile_cmd,
+            save_profile_cmd,
+            update_profile_live,
+            start_broadcast,
+            stop_broadcast,
+            set_brightness,
+            push_page_once,
+            push_poster_once,
+            nav_page,
+            set_page_lock,
+            focus_action,
+            send_test_notify,
+            list_ports_cmd,
+            rescan_plugins,
+            save_app_settings_cmd,
+            get_autostart_status,
+            set_autostart,
+            open_plugin_dir,
+            open_startup_folder,
+            pick_file,
+            pick_folder
+        ])
+        .setup(move |app| {
+            // System tray with dynamic actions
+            let show_i = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+            let toggle_i = MenuItem::with_id(app, "toggle", "开始 / 停止轮播", true, None::<&str>)?;
+            let next_i = MenuItem::with_id(app, "next", "下一页", true, None::<&str>)?;
+            let lock_i = MenuItem::with_id(app, "lock", "锁定 / 解锁当前页", true, None::<&str>)?;
+            let b100 = MenuItem::with_id(app, "b100", "亮度 100%", true, None::<&str>)?;
+            let b60 = MenuItem::with_id(app, "b60", "亮度 60%", true, None::<&str>)?;
+            let b25 = MenuItem::with_id(app, "b25", "亮度 25%", true, None::<&str>)?;
+            let b0 = MenuItem::with_id(app, "b0", "熄屏 (0%)", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "退出 Lumasync Studio", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let sep3 = PredefinedMenuItem::separator(app)?;
+            let menu = Menu::with_items(
+                app,
+                &[&show_i, &sep1, &toggle_i, &next_i, &lock_i, &sep2, &b100, &b60, &b25, &b0, &sep3, &quit_i],
+            )?;
+
+            TrayIconBuilder::new()
+                .icon(load_tray_icon())
+                .tooltip("Lumasync Studio")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_or_create_main_window(tray.app_handle());
+                    }
+                })
+                .on_menu_event(|app, event| {
+                    let st = app.state::<AppState>();
+                    match event.id().as_ref() {
+                        "show" => show_or_create_main_window(app),
+                        "toggle" => {
+                            let is_running = st.broadcast.lock().unwrap().is_some();
+                            if is_running {
+                                st.stop_broadcast_inner();
+                            } else {
+                                st.start_broadcast_inner(None);
+                            }
+                        }
+                        "next" => {
+                            if let Some(ref h) = *st.broadcast.lock().unwrap() {
+                                h.send(BroadcastCmd::NextPage);
+                            }
+                        }
+                        "lock" => {
+                            let cur = st.broadcast_status.lock().map(|g| g.locked).unwrap_or(false);
+                            if let Some(ref h) = *st.broadcast.lock().unwrap() {
+                                h.send(BroadcastCmd::SetLock(!cur));
+                            }
+                            if let Ok(mut g) = st.broadcast_status.lock() {
+                                g.locked = !cur;
+                            }
+                        }
+                        "b100" | "b60" | "b25" | "b0" => {
+                            let v: u8 = match event.id().as_ref() {
+                                "b100" => 100,
+                                "b60" => 60,
+                                "b25" => 25,
+                                _ => 0,
+                            };
+                            if let Ok(mut p) = st.profile.lock() {
+                                p.brightness = v;
+                            }
+                            if let Some(ref h) = *st.broadcast.lock().unwrap() {
+                                h.send(BroadcastCmd::SetBrightness(v));
+                            }
+                        }
+                        "quit" => {
+                            st.quit_requested.store(true, Ordering::SeqCst);
+                            st.stop_broadcast_inner();
+                            let api = st.api_server.lock().unwrap().take();
+                            if let Some(srv) = api {
+                                srv.stop();
+                            }
+                            app.exit(0);
+                        }
+                        _ => {}
+                    }
+                })
+                .build(app)?;
+
+            if start_minimized {
+                // Immediately destroy the initial WebView2 window so idle background RAM stays minimal.
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.destroy();
+                }
+            } else if let Some(win) = app.get_webview_window("main") {
+                #[cfg(windows)]
+                apply_dark_titlebar(&win);
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let st = window.app_handle().state::<AppState>();
+                let min_to_tray = st.current_settings().minimize_to_tray;
+                if min_to_tray && !st.quit_requested.load(Ordering::SeqCst) {
+                    // Destroy WebView2 completely so background footprint drops to ~10-15 MB pure Rust!
+                    api.prevent_close();
+                    let _ = window.destroy();
+                } else {
+                    st.quit_requested.store(true, Ordering::SeqCst);
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::ExitRequested { api, .. } = event {
+            let st = app_handle.state::<AppState>();
+            if !st.quit_requested.load(Ordering::SeqCst) && st.current_settings().minimize_to_tray {
+                api.prevent_exit();
+            }
+        }
+    });
+}

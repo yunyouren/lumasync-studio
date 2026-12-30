@@ -1,0 +1,14 @@
+{
+  "type_id": "ext_hello_demo",
+  "name": "外部插件示例 · Hello",
+  "category": "插件",
+  "version": "1.0",
+  "author": "User",
+  "description": "通过调用外部脚本输出 JSON 卡片（或 PNG 图片字节）动态更新小屏画面，无需编译 Rust。",
+  "command": "python examples/hello_plugin.py",
+  "output": "json",
+  "refresh_interval": 2.0,
+  "fields": [
+    {"key": "message", "label": "问候语", "type": "text", "default": "你好，来自外部插件"}
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "name": "默认桌面主屏",
+  "brightness": 100,
+  "pages": [
+    {
+      "id": "clock_weather_1798596028624",
+      "name": "智能时钟 · 南京栖霞",
+      "program": "clock_weather",
+      "duration": 8.0,
+      "settings": {
+        "label": "LUMASYNC HUB",
+        "city": "南京栖霞",
+        "show_seconds": true
+      }
+    },
+    {
+      "id": "system_monitor_1798596028624",
+      "name": "系统仪表盘",
+      "program": "system_monitor",
+      "duration": 8.0,
+      "settings": {
+        "network_refresh": 0.5
+      }
+    },
+    {
+      "id": "now_playing_1798596028624",
+      "name": "正在播放 · 歌词",
+      "program": "now_playing",
+      "duration": 8.0,
+      "settings": {
+        "lyrics": true
+      }
+    },
+    {
+      "id": "focus_timer_1798596028624",
+      "name": "专注番茄钟",
+      "program": "focus_timer",
+      "duration": 8.0,
+      "settings": {
+        "focus_minutes": 25.0,
+        "break_minutes": 5.0,
+        "task": "专注工作"
+      }
+    }
+  ]
+}

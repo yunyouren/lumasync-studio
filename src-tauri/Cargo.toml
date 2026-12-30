@@ -1,0 +1,46 @@
+[package]
+name = "lumasync-studio"
+version = "3.0.0"
+description = "Lumasync Studio — Rust + Tauri v2 controller for 428x140 secondary screens"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = "4"
+tiny-skia = "0.11"
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+sysinfo = "0.33"
+chrono = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
+tiny_http = "0.12"
+base64 = "0.22"
+rfd = "0.15"
+sha1_smol = "1"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_SystemInformation",
+    "Win32_System_StationsAndDesktops",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_Graphics_Dwm",
+    "Media_Control",
+    "Storage_Streams",
+    "Foundation",
+    "Foundation_Collections",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
