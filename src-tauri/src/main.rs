@@ -32,7 +32,15 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use theme::{theme_catalog, ScreenTheme, ThemeMeta};
 
+#[derive(Default)]
+struct PreviewCache {
+    revision: u32,
+    key: Option<programs::FrameKey>,
+    pixels: Vec<u8>,
+}
+
 struct AppState {
+    preview: Mutex<PreviewCache>,
     settings: Arc<Mutex<AppSettings>>,
     profile: Arc<Mutex<Profile>>,
     profile_stem: Arc<Mutex<String>>,
@@ -247,7 +255,8 @@ struct BootstrapPayload {
 
 #[derive(Serialize)]
 struct PreviewPayload {
-    data_url: String,
+    data_url: Option<String>,
+    revision: u32,
     accent: String,
     refresh_ms: u64,
 }
@@ -367,14 +376,26 @@ fn get_bootstrap(state: tauri::State<'_, AppState>) -> BootstrapPayload {
 }
 
 #[tauri::command]
-fn get_preview_frame(state: tauri::State<'_, AppState>, page: ProfilePage) -> PreviewPayload {
+fn get_preview_frame(state: tauri::State<'_, AppState>, page: ProfilePage, revision: Option<u32>) -> PreviewPayload {
     let theme = state.current_theme();
-    let canvas = state.ctx.render_page(&page, &theme);
-    let png = canvas.to_png_bytes();
+    let mut cache = state.preview.lock().unwrap();
+    let key = state.ctx.frame_key(&page, &theme);
+    let synced = revision == Some(cache.revision) && !cache.pixels.is_empty();
+    let mut data_url = None;
+    if !synced || key.is_none() || cache.key != key {
+        let canvas = state.ctx.render_page(&page, &theme);
+        if !synced || cache.pixels != canvas.pixmap.data() {
+            data_url = Some(format!("data:image/png;base64,{}", B64.encode(canvas.to_png_bytes())));
+            cache.revision = cache.revision.wrapping_add(1);
+            cache.pixels = canvas.pixmap.take();
+        }
+        cache.key = key;
+    }
     let accent = theme::hex_of(theme.accent_primary);
     let refresh_ms = (state.ctx.refresh_interval_for(&page.program) * 1000.0).clamp(35.0, 1500.0) as u64;
     PreviewPayload {
-        data_url: format!("data:image/png;base64,{}", B64.encode(png)),
+        data_url,
+        revision: cache.revision,
         accent,
         refresh_ms,
     }
@@ -821,6 +842,7 @@ fn main() {
     }));
 
     let app_state = AppState {
+        preview: Mutex::default(),
         settings: Arc::new(Mutex::new(loaded_settings)),
         profile: Arc::new(Mutex::new(initial_profile)),
         profile_stem: Arc::new(Mutex::new(initial_stem)),

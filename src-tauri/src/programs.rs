@@ -391,6 +391,15 @@ struct ExtEntry {
 // Render context
 // ---------------------------------------------------------------------------
 
+// Only skip frames whose entire visible input can be compared cheaply.
+#[derive(PartialEq)]
+pub struct FrameKey {
+    program: String,
+    settings: Map<String, Value>,
+    theme: String,
+    clock: Option<(NaiveDateTime, String, Option<crate::telemetry::WeatherData>)>,
+}
+
 pub struct RenderContext {
     pub fonts: Arc<FontBank>,
     pub system: Arc<SystemTelemetry>,
@@ -485,7 +494,8 @@ impl RenderContext {
     }
 
     pub fn refresh_interval_for(&self, type_id: &str) -> f64 {
-        for s in builtin_schemas() {
+        static SCHEMAS: std::sync::OnceLock<Vec<ProgramSchema>> = std::sync::OnceLock::new();
+        for s in SCHEMAS.get_or_init(builtin_schemas) {
             if s.type_id == type_id {
                 return s.refresh_interval;
             }
@@ -505,6 +515,29 @@ impl RenderContext {
             let st = map.entry(page.id.clone()).or_default();
             st.control(action, focus_sec, break_sec);
         }
+    }
+
+    pub fn frame_key(&self, page: &ProfilePage, theme: &ScreenTheme) -> Option<FrameKey> {
+        if theme.wallpaper_path.is_some() { return None; }
+        let clock = match page.program.as_str() {
+            "custom_card" => None,
+            "now_playing" if self.media.is_empty() => None,
+            "clock_weather" => {
+                let mut now = Local::now().naive_local().with_nanosecond(0)?;
+                if !get_bool(&page.settings, "show_seconds", true) {
+                    now = now.with_second(0)?;
+                }
+                let city = get_str(&page.settings, "city", "南京栖霞");
+                Some((now, self.clock_font.lock().ok()?.clone(), self.weather.get(&city)))
+            }
+            _ => return None,
+        };
+        Some(FrameKey {
+            program: page.program.clone(),
+            settings: page.settings.clone(),
+            theme: theme.id.clone(),
+            clock,
+        })
     }
 
     pub fn render_page(&self, page: &ProfilePage, theme: &ScreenTheme) -> Canvas2x {
@@ -1347,6 +1380,49 @@ fn get_f64(s: &Map<String, Value>, key: &str, default: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_background_matches_original_pixels() {
+        let fonts = FontBank::load();
+        for id in ["warm", "warm", "industrial", "industrial", "warm"] {
+            let t = ScreenTheme::from_id(id, "");
+            let mut original = Canvas2x::new(fonts.clone());
+            original.fill_linear_gradient(t.bg_tl, t.bg_br);
+            original.fill_circle(408.0, 134.0, 135.0, t.bg_glow);
+            let mut cached = Canvas2x::new(fonts.clone());
+            cached.fill_theme_bg(&t);
+            assert!(original.pixmap.data() == cached.pixmap.data());
+        }
+    }
+
+    #[test]
+    fn repeated_card_can_skip_only_identical_inputs() {
+        let ctx = RenderContext::new("sans".into());
+        let t = ScreenTheme::from_id("warm", "");
+        let mut page = ProfilePage {
+            id: "test".into(), name: "test".into(), enabled: true,
+            program: "custom_card".into(), duration: 8.0, settings: Map::new(),
+        };
+        let key = ctx.frame_key(&page, &t);
+        assert!(key.is_some());
+        let start = Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(ctx.render_page(&page, &t).to_rgb888());
+        }
+        let redraw = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..100 {
+            assert!(ctx.frame_key(&page, &t) == key);
+        }
+        println!("100 static frames: redraw={redraw:?}, compare={:?}", start.elapsed());
+        assert!(ctx.frame_key(&page, &ScreenTheme::from_id("industrial", "")) != key);
+        page.settings.insert("title".into(), Value::String("edited".into()));
+        assert!(ctx.frame_key(&page, &t) != key);
+        for program in ["ticker", "gallery", "focus_timer", "system_monitor", "countdown"] {
+            page.program = program.into();
+            assert!(ctx.frame_key(&page, &t).is_none());
+        }
+    }
 
     #[test]
     fn all_builtin_programs_render_cleanly() {

@@ -170,9 +170,17 @@ pub fn spawn_broadcaster(
                         let mut last_policy_check = Instant::now();
                         let mut current_theme = theme_now;
 
+                        let mut last_frame = None;
+                        let mut wake = Instant::now();
                         while !stop {
-                            // Drain pending commands
-                            while let Ok(cmd) = rx.try_recv() {
+                            // Commands interrupt the wait immediately, even on static pages.
+                            let pending = match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
+                                Ok(cmd) => Some(cmd),
+                                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                            };
+                            for cmd in pending.into_iter().chain(rx.try_iter()) {
+                                last_frame = None;
                                 match cmd {
                                     BroadcastCmd::Stop => {
                                         stop = true;
@@ -331,7 +339,8 @@ pub fn spawn_broadcaster(
                             }
 
                             if blanked {
-                                std::thread::sleep(Duration::from_millis(200));
+                                last_frame = None;
+                                wake = last_policy_check + Duration::from_secs(1);
                                 continue;
                             }
 
@@ -345,7 +354,12 @@ pub fn spawn_broadcaster(
                             }
 
                             let enabled: Vec<_> =
-                                profile.pages.iter().filter(|p| p.enabled).cloned().collect();
+                                profile.pages.iter().filter(|p| p.enabled).collect();
+                            wake = last_policy_check + Duration::from_secs(1);
+                            if let Some((until, ..)) = &toast_until {
+                                last_frame = None;
+                                wake = wake.min(*until);
+                            }
                             if !enabled.is_empty() {
                                 if idx >= enabled.len() {
                                     idx = 0;
@@ -356,12 +370,24 @@ pub fn spawn_broadcaster(
                                     && enabled.len() > 1
                                     && page_started.elapsed() >= dur
                                 {
+                                    last_frame = None;
                                     idx = (idx + 1) % enabled.len();
                                     page_started = Instant::now();
                                     next_due = Instant::now();
                                 }
                             }
 
+                            if !locked && enabled.len() > 1 && toast_until.is_none() {
+                                let end = page_started + Duration::from_secs_f64(enabled[idx].duration.max(0.5));
+                                wake = wake.min(end);
+                                if end.saturating_duration_since(Instant::now()) <= Duration::from_secs(2) {
+                                    match enabled[(idx + 1) % enabled.len()].program.as_str() {
+                                        "system_monitor" => ctx.system.request_sample(),
+                                        "now_playing" => ctx.media.request_sample(),
+                                        _ => {}
+                                    }
+                                }
+                            }
                             if Instant::now() >= next_due {
                                 let render_res: Option<(Canvas2x, f64, String, String)> =
                                     if let Some((_, ref img_opt, ref txt_opt, ref mut rendered)) = toast_until {
@@ -389,8 +415,15 @@ pub fn spawn_broadcaster(
                                             None
                                         }
                                     } else if let Some(pg) = enabled.get(idx) {
-                                        let cv = ctx.render_page(pg, &current_theme);
                                         let interval = ctx.refresh_interval_for(&pg.program);
+                                        let key = ctx.frame_key(pg, &current_theme);
+                                        if key.is_some() && last_frame == key {
+                                            next_due = Instant::now() + Duration::from_secs_f64(interval);
+                                            wake = wake.min(next_due);
+                                            continue;
+                                        }
+                                        last_frame = key;
+                                        let cv = ctx.render_page(pg, &current_theme);
                                         Some((cv, interval, pg.id.clone(), pg.name.clone()))
                                     } else {
                                         None
@@ -430,7 +463,9 @@ pub fn spawn_broadcaster(
                                 }
                             }
 
-                            std::thread::sleep(Duration::from_millis(25));
+                            if toast_until.is_none() && !enabled.is_empty() {
+                                wake = wake.min(next_due);
+                            }
                         }
                     }
                     Err(e) => {

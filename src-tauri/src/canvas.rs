@@ -511,9 +511,25 @@ impl Canvas2x {
     }
 
     pub fn fill_theme_bg(&mut self, theme: &ScreenTheme) {
-        self.fill_linear_gradient(theme.bg_tl, theme.bg_br);
-        // Subtle radial-like accent wash at bottom-right corner
-        self.fill_circle(408.0, 134.0, 135.0, theme.bg_glow);
+        // The opaque background is identical across pages. Cache one per render thread.
+        thread_local! {
+            static BACKGROUND: std::cell::RefCell<Option<([Rgba; 3], Pixmap)>> = const { std::cell::RefCell::new(None) };
+        }
+        let colors = [theme.bg_tl, theme.bg_br, theme.bg_glow];
+        let hit = BACKGROUND.with(|slot| {
+            if let Some((key, pixels)) = slot.borrow().as_ref() {
+                if *key == colors {
+                    self.pixmap.data_mut().copy_from_slice(pixels.data());
+                    return true;
+                }
+            }
+            false
+        });
+        if !hit {
+            self.fill_linear_gradient(theme.bg_tl, theme.bg_br);
+            self.fill_circle(408.0, 134.0, 135.0, theme.bg_glow);
+            BACKGROUND.with(|slot| *slot.borrow_mut() = Some((colors, self.pixmap.clone())));
+        }
         // Optional wallpaper cover with dark frosted scrim
         if let Some(ref wp) = theme.wallpaper_path {
             if Path::new(wp).is_file() {

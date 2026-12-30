@@ -43,6 +43,7 @@ pub struct SystemSnapshot {
 }
 
 pub struct SystemTelemetry {
+    demand: std::sync::mpsc::SyncSender<()>,
     data: Arc<Mutex<SystemSnapshot>>,
 }
 
@@ -77,6 +78,8 @@ impl SystemTelemetry {
     pub fn start() -> Arc<Self> {
         let data = Arc::new(Mutex::new(SystemSnapshot::default()));
         let data_bg = Arc::clone(&data);
+        // Coalesce preview and broadcast requests. Sleep indefinitely between active pages.
+        let (demand, requests) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("lumasync-sys".into())
             .spawn(move || {
@@ -94,7 +97,7 @@ impl SystemTelemetry {
                 let mut gpu_failures = 0u32;
                 let mut gpu_enabled = true;
 
-                loop {
+                while requests.recv().is_ok() {
                     sys.refresh_cpu_usage();
                     sys.refresh_cpu_frequency();
                     sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
@@ -176,10 +179,15 @@ impl SystemTelemetry {
                 }
             })
             .ok();
-        Arc::new(Self { data })
+        Arc::new(Self { demand, data })
+    }
+
+    pub fn request_sample(&self) {
+        let _ = self.demand.try_send(());
     }
 
     pub fn snapshot(&self) -> SystemSnapshot {
+        self.request_sample();
         self.data.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
@@ -188,7 +196,7 @@ impl SystemTelemetry {
 // Weather telemetry (Open-Meteo + disk cache)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WeatherData {
     pub city: String,
     pub temperature: f64,
@@ -505,6 +513,7 @@ struct LyricsCache {
 }
 
 pub struct MediaTelemetry {
+    demand: std::sync::mpsc::SyncSender<()>,
     current: Arc<Mutex<Option<MediaSnapshot>>>,
     lyrics: Arc<Mutex<LyricsCache>>,
 }
@@ -631,6 +640,8 @@ impl MediaTelemetry {
             inflight: HashSet::new(),
         }));
         let current_bg = Arc::clone(&current);
+        // Coalesce preview and broadcast requests. Sleep indefinitely between active pages.
+        let (demand, requests) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("lumasync-smtc".into())
             .spawn(move || {
@@ -642,7 +653,7 @@ impl MediaTelemetry {
                     );
                 }
                 let mut last_cover: (String, Option<RgbaImage>) = (String::new(), None);
-                loop {
+                while requests.recv().is_ok() {
                     #[cfg(windows)]
                     let snap = query_smtc_once(&mut last_cover);
                     #[cfg(not(windows))]
@@ -654,10 +665,20 @@ impl MediaTelemetry {
                 }
             })
             .ok();
-        Arc::new(Self { current, lyrics })
+        Arc::new(Self { demand, current, lyrics })
+    }
+
+    pub fn request_sample(&self) {
+        let _ = self.demand.try_send(());
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.request_sample();
+        self.current.lock().is_ok_and(|snap| snap.is_none())
     }
 
     pub fn snapshot(&self) -> Option<MediaSnapshot> {
+        self.request_sample();
         self.current.lock().ok().and_then(|g| g.clone())
     }
 

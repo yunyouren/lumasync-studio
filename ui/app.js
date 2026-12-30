@@ -412,18 +412,30 @@ async function refreshThumbnails() {
   } catch (_) {}
 }
 
+let previewRevision = null;
+let previewRequest = 0;
+document.addEventListener("visibilitychange", () => {
+  tickPreview();
+  clearTimeout(state.statusTimer);
+  if (!document.hidden) pollStatus();
+});
+
 async function tickPreview() {
+  const request = ++previewRequest;
   clearTimeout(state.previewTimer);
+  if (document.hidden) return;
   const pg = currentPage();
   if (!pg) return;
   try {
-    const res = await invoke("get_preview_frame", { page: pg });
-    $("previewImg").src = res.data_url;
+    const res = await invoke("get_preview_frame", { page: pg, revision: previewRevision });
+    if (request !== previewRequest) return;
+    if (res.data_url) $("previewImg").src = res.data_url;
+    previewRevision = res.revision;
     $("ambientGlow").style.background = res.accent;
     $("previewMeta").textContent = `${pg.program} · 428×140 (2× 渲染)`;
     state.previewTimer = setTimeout(tickPreview, Math.max(80, Math.min(res.refresh_ms, 1000)));
   } catch (e) {
-    state.previewTimer = setTimeout(tickPreview, 1000);
+    if (request === previewRequest) state.previewTimer = setTimeout(tickPreview, 1000);
   }
 }
 
@@ -472,7 +484,8 @@ async function pollStatus() {
     lockBtn.classList.toggle("active", !!st.locked);
     lockBtn.textContent = st.locked ? "🔒 已锁定当前页" : "🔓 锁定当前页";
   } catch (_) {}
-  state.statusTimer = setTimeout(pollStatus, 350);
+  clearTimeout(state.statusTimer);
+  if (!document.hidden) state.statusTimer = setTimeout(pollStatus, 350);
 }
 
 async function saveSettingsSilent() {
