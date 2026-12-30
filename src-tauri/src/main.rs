@@ -238,7 +238,6 @@ struct PreviewPayload {
     revision: u32,
     accent: String,
     refresh_ms: u64,
-    photo_version: Option<u64>,
 }
 
 #[cfg(windows)]
@@ -432,7 +431,6 @@ fn get_preview_frame(state: tauri::State<'_, AppState>, page: ProfilePage, revis
     let theme = state.current_theme();
     let mut cache = state.preview.lock().unwrap();
     let plan = state.ctx.prepare(&page, &theme);
-    let photo_version = plan.photo_version();
     let synced = revision == Some(cache.revision) && !cache.pixels.is_empty();
     let mut data_url = None;
     if !synced || plan.key.is_none() || cache.key != plan.key {
@@ -452,7 +450,6 @@ fn get_preview_frame(state: tauri::State<'_, AppState>, page: ProfilePage, revis
         revision: cache.revision,
         accent,
         refresh_ms,
-        photo_version,
     }
 }
 

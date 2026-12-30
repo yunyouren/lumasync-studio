@@ -241,9 +241,68 @@ def run():
         clock.click('[data-font="flip"]')
         clock.click('[data-index="1"]')
         assert clock.locator("#clockOptions").is_hidden()
+        # The first batch may contain placeholder data and finish after a selection.
+        live = browser.new_page(viewport={"width": 1120, "height": 700})
+        live.set_default_timeout(6000)
+        live.on("pageerror", lambda e: errors.append(str(e)))
+        live.add_init_script(MOCK + r"""
+          pages[1].program = "now_playing";
+          pages[2].program = "system_monitor";
+          const original = window.__TAURI__.core.invoke;
+          let batch = 0, frame = 0;
+          window.__TAURI__.core.invoke = async (cmd, args) => {
+            const result = await original(cmd, args);
+            if (cmd === "get_page_thumbnails") {
+              const id = ++batch;
+              if (id === 1) await new Promise(r => window.finishBatch = r);
+              return result.map(url => url + "#sample" + id);
+            }
+            if (cmd === "get_preview_frame" && args.page.program === "now_playing") {
+              ++frame;
+              result.data_url = frame <= 2 ? img + "#track" + frame : null;
+              result.refresh_ms = 150;
+            }
+            return result;
+          };
+        """)
+        live.goto((ROOT / "ui" / "index.html").as_uri())
+        live.wait_for_function("!!window.finishBatch")
+        live.click('[data-index="1"]')
+        live.wait_for_function("previewImg.src.endsWith('#track2')")
+        live.evaluate("finishBatch()")
+        live.wait_for_function("document.getElementById('thumb-2').src.endsWith('#sample1')")
+        live.wait_for_function("document.getElementById('thumb-2').src.endsWith('#sample2')")
+        assert live.evaluate("document.getElementById('thumb-1').src === previewImg.src")
+        assert live.evaluate("""calls.filter(c => c[0] === 'get_page_thumbnails').every(
+            ([, args]) => args.pages.every(p => p.program !== 'custom_card'))""")
+        live.click('[data-index="0"]')
+        live.wait_for_function("document.getElementById('thumb-1').src.includes('#sample')")
+        assert not live.locator("#thumb-1").get_attribute("src").endswith("#sample1")
+        assert live.evaluate("document.getElementById('thumb-0').src === previewImg.src")
+        # Outside the scrolling viewport, a dynamic page must stop requesting frames.
+        live.evaluate("document.getElementById('playlistContainer').style.maxHeight = '125px'")
+        live.evaluate("document.getElementById('playlistContainer').scrollTop = 0")
+        live.evaluate("calls.length = 0")
+        live.wait_for_timeout(3300)
+        assert live.evaluate("!calls.some(([name]) => name === 'get_page_thumbnails')")
+        live.locator("#thumb-2").scroll_into_view_if_needed()
+        live.wait_for_function("calls.some(([name]) => name === 'get_page_thumbnails')")
+        # Simulate WebView visibility changes without touching a desktop window.
+        live.evaluate("""() => {
+            Object.defineProperty(document, 'hidden', {value: true, configurable: true});
+            document.dispatchEvent(new Event('visibilitychange'));
+            calls.length = 0;
+        }""")
+        live.wait_for_timeout(3200)
+        assert live.evaluate("calls.length === 0")
+        live.evaluate("""() => {
+            delete document.hidden;
+            document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        live.wait_for_function("calls.some(([name]) => name === 'get_page_thumbnails')")
         assert not errors, errors
         browser.close()
-        print("PASS editor drafts, preview, thumbnail delta, stale replies, dialogs, profiles, exit, layout, playback, diagnostics and contextual controls")
+        print("PASS editor drafts, preview, live thumbnail sync, thumbnail delta, stale replies, dialogs, profiles, exit, layout, playback, diagnostics and contextual controls")
 
 
 if __name__ == "__main__":

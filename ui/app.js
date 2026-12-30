@@ -656,30 +656,44 @@ function applyBrightnessPreviewFilter() {
 }
 
 const thumbnails = new Map();
-const albumVersions = new Map();
+const dynamicPrograms = new Set([
+  "now_playing", "system_monitor", "clock_weather", "focus_timer", "countdown", "gallery", "ticker",
+]);
+const thumbnailInterval = 2500;
 
 function thumbnailKey(pg) {
   const { theme, wallpaper_path, clock_font } = state.settings;
   return JSON.stringify([pg.program, pg.settings, theme,
     theme === "wallpaper" && wallpaper_path, pg.program === "clock_weather" && clock_font,
-    pg.program === "gallery" && albumVersions.get(pg.id), schemaFor(pg.program)?.source?.startsWith("外部") && state.pluginRevision]);
+    schemaFor(pg.program)?.source?.startsWith("外部") && state.pluginRevision]);
 }
 
-async function refreshThumbnails() {
+async function refreshThumbnails(tick = false) {
+  if (document.hidden) return;
   const pages = state.profile.pages;
-  const ids = new Set(pages.map((pg) => pg.id));
-  for (const id of thumbnails.keys()) {
-    if (!ids.has(id)) { thumbnails.delete(id); albumVersions.delete(id); }
+  if (!tick) {
+    const ids = new Set(pages.map((pg) => pg.id));
+    for (const id of thumbnails.keys()) {
+      if (!ids.has(id)) thumbnails.delete(id);
+    }
   }
   const pending = [];
+  const now = performance.now();
+  const viewport = $("playlistContainer").getBoundingClientRect();
   pages.forEach((pg, i) => {
-    const key = thumbnailKey(pg);
+    const img = $("thumb-" + i);
+    if (!img) return;
     const old = thumbnails.get(pg.id);
-    if (old?.key === key) {
-      if (old.url && $("thumb-" + i)) $("thumb-" + i).src = old.url;
-      return;
-    }
-    const item = { id: pg.id, key };
+    const fresh = old && (old.pending || !dynamicPrograms.has(pg.program) || now < old.next);
+    if (tick && fresh) return;
+    const key = thumbnailKey(pg);
+    if (old && old.key !== key) thumbnails.delete(pg.id);
+    if (old?.key === key && old.url && !img.hasAttribute("src")) img.src = old.url;
+    // The selected card is supplied by tickPreview, never a second render.
+    if (i === state.selectedIdx || (fresh && old.key === key)) return;
+    const rect = img.getBoundingClientRect();
+    if (rect.bottom <= viewport.top || rect.top >= viewport.bottom) return;
+    const item = { id: pg.id, key, pending: true, url: old?.key === key ? old.url : null };
     thumbnails.set(pg.id, item);
     pending.push({ item, page: pg });
   });
@@ -689,12 +703,15 @@ async function refreshThumbnails() {
     pending.forEach(({ item }, i) => {
       if (thumbnails.get(item.id) !== item) return;
       const index = state.profile.pages.findIndex((p) => p.id === item.id);
-      if (index < 0 || thumbnailKey(state.profile.pages[index]) !== item.key || !urls[i]) {
+      if (index < 0 || index === state.selectedIdx || thumbnailKey(state.profile.pages[index]) !== item.key || !urls[i]) {
         thumbnails.delete(item.id);
         return;
       }
+      item.pending = false;
+      item.next = performance.now() + thumbnailInterval;
+      const img = $("thumb-" + index);
+      if (img && item.url !== urls[i]) img.src = urls[i];
       item.url = urls[i];
-      if ($("thumb-" + index)) $("thumb-" + index).src = item.url;
     });
   } catch (_) {
     for (const { item } of pending) {
@@ -704,11 +721,15 @@ async function refreshThumbnails() {
 }
 
 let previewRevision = null;
+let previewUrl = null;
 let previewRequest = 0;
 document.addEventListener("visibilitychange", () => {
   tickPreview();
   clearTimeout(state.statusTimer);
-  if (!document.hidden) pollStatus();
+  if (!document.hidden) {
+    refreshThumbnails();
+    pollStatus();
+  }
 });
 
 async function tickPreview() {
@@ -717,19 +738,26 @@ async function tickPreview() {
   if (document.hidden) return;
   const pg = currentPage();
   if (!pg) {
+    previewRevision = previewUrl = null;
     $("previewImg").removeAttribute("src");
     return;
   }
   try {
     const res = await invoke("get_preview_frame", { page: pg, revision: previewRevision });
     if (request !== previewRequest) return;
-    if (res.data_url) $("previewImg").src = res.data_url;
+    if (res.data_url) {
+      previewUrl = res.data_url;
+      $("previewImg").src = previewUrl;
+    }
     previewRevision = res.revision;
-    if (pg.program === "gallery" && res.photo_version != null) {
-      const last = albumVersions.get(pg.id);
-      albumVersions.set(pg.id, res.photo_version);
-      if (last == null && thumbnails.has(pg.id)) thumbnails.get(pg.id).key = thumbnailKey(pg);
-      else if (last !== res.photo_version) refreshThumbnails();
+    // A deduplicated reply reuses the previous frame, even after a page switch.
+    const img = $("thumb-" + state.selectedIdx);
+    const cached = thumbnails.get(pg.id);
+    if (img && previewUrl && (res.data_url || cached?.pending || cached?.url !== previewUrl || !img.hasAttribute("src"))) {
+      img.src = previewUrl;
+      thumbnails.set(pg.id, {
+        key: thumbnailKey(pg), url: previewUrl, next: performance.now() + thumbnailInterval,
+      });
     }
     $("ambientGlow").style.background = res.accent;
     state.previewTimer = setTimeout(tickPreview, Math.max(1, Math.min(res.refresh_ms, 60000)));
@@ -789,6 +817,7 @@ async function pollStatus() {
     lockBtn.classList.toggle("active", !!st.locked);
     lockBtn.textContent = st.locked ? "🔒 已锁定当前页" : "🔓 锁定当前页";
   } catch (_) {}
+  refreshThumbnails(true);
   clearTimeout(state.statusTimer);
   if (!document.hidden) state.statusTimer = setTimeout(pollStatus, state.status.running ? 750 : 1500);
 }
@@ -929,6 +958,7 @@ async function requestQuit() {
 
 function wireEvents() {
   $("exitBtn").onclick = requestQuit;
+  $("playlistContainer").addEventListener("scrollend", () => refreshThumbnails());
   $("settingsModal").addEventListener("input", updateSettingsFields);
   const connection = $("connection");
   document.addEventListener("pointerdown", (e) => {
