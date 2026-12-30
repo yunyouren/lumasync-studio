@@ -115,7 +115,8 @@ html, body {
   align-items: center;
   gap: 6px;
   flex: 1;
-  flex-wrap: nowrap;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .control-group {
@@ -143,9 +144,14 @@ html, body {
   background: var(--surface);
   border: 1px solid var(--border);
   min-width: 175px;
+  max-width: 210px;
 }
 
+#profileSelect { max-width: 160px; }
+.conn-chip > div { min-width: 0; }
+
 .status-led {
+  flex-shrink: 0;
   width: 8px;
   height: 8px;
   border-radius: 99px;
@@ -158,7 +164,14 @@ html, body {
 .status-led.err { background: var(--red); box-shadow: 0 0 10px rgba(255, 93, 110, 0.55); }
 
 .conn-title { font-size: 11.5px; font-weight: 600; line-height: 1.2; }
-.conn-sub { font-size: 10px; color: var(--text-3); font-family: var(--font-mono); }
+.conn-sub {
+  font-size: 10px;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 /* Buttons & inputs */
 .btn {
@@ -205,6 +218,8 @@ html, body {
 .btn-lg { padding: 9px 18px; font-size: 13px; border-radius: 10px; }
 .btn-block { width: 100%; padding: 10px 14px; font-size: 13px; }
 .btn-icon { padding: 5px 8px; }
+.exit-btn { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.exit-btn:is(:hover, :focus-visible) { color: #ff9ba6; border-color: var(--red); background: rgba(255, 93, 110, 0.12); }
 
 .select-input, .text-input {
   background: var(--surface-2);
@@ -693,8 +708,7 @@ input:checked + .pill-switch::after { transform: translateX(12px); background: #
 .err-box { padding: 9px 11px; border-radius: 8px; background: rgba(255, 93, 110, 0.12); border: 1px solid rgba(255, 93, 110, 0.3); color: #ffb4bd; font-family: var(--font-mono); font-size: 11px; }
 
 @media (max-width: 1260px) {
-  .topbar { flex-wrap: wrap; }
-  .toolbar-controls { min-width: 0; flex-wrap: wrap; }
+  .topbar { gap: 8px; padding-inline: 12px; }
   .workspace {
     grid-template-columns: 240px minmax(0, 1fr) 280px;
   }

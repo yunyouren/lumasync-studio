@@ -480,6 +480,7 @@ async function pollStatus() {
       $("connSub").textContent = st.port ? `${st.firmware} · ${st.port}` : "自动检测 1A86:FE0C";
       $("activeBroadcastLabel").textContent = "未在广播 · 当前仅在本窗口预览";
     }
+    $("connSub").title = $("connSub").textContent;
     const lockBtn = $("lockPageBtn");
     lockBtn.classList.toggle("active", !!st.locked);
     lockBtn.textContent = st.locked ? "🔒 已锁定当前页" : "🔓 锁定当前页";
@@ -603,11 +604,25 @@ async function handleAutostartToggle() {
   }
 }
 
-function wireEvents() {
-  $("quitStudioBtn").onclick = async () => {
-    if (!window.confirm("退出将停止小屏轮播，未保存的修改会丢失。确定退出？")) return;
+async function requestQuit() {
+  const message = state.status.running
+    ? "退出将停止小屏轮播并释放串口。未保存的修改会丢失。确定退出？"
+    : "未保存的修改会丢失。确定退出程序？";
+  if (!window.confirm(message)) return;
+
+  const buttons = [$("exitBtn"), $("quitStudioBtn")];
+  for (const button of buttons) button.disabled = true;
+  try {
     await invoke("quit_studio");
-  };
+  } catch (err) {
+    for (const button of buttons) button.disabled = false;
+    window.alert(`退出失败：${err?.message || err}`);
+  }
+}
+
+function wireEvents() {
+  $("exitBtn").onclick = requestQuit;
+  $("quitStudioBtn").onclick = requestQuit;
   document.querySelectorAll("[data-close]").forEach((btn) => {
     btn.onclick = () => $(btn.dataset.close).classList.add("hidden");
   });
