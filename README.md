@@ -24,6 +24,31 @@
 | `/api/page` | `POST` | `{"action":"next"}` 等，支持 `next`、`prev`、`lock`、`unlock`、`toggle_lock`、`select` |
 | `/api/broadcast` | `POST` | `{"action":"start"}` 等，支持 `start`、`stop`、`toggle` |
 
+## 控制正在运行的程序
+
+从当前安装目录运行以下命令，每次只选一条。命令通过当前 Windows 会话中的命名事件工作，即使关闭本地 HTTP 接口也可使用。
+
+```powershell
+$exe = Join-Path $env:LOCALAPPDATA 'Programs\LumasyncStudio\LumasyncStudio.exe'
+& $exe --show
+& $exe --quit
+& $exe --restart
+```
+
+- `--show` 唤醒主窗口。没有实例时打开程序，默认不启动轮播。
+- `--quit` 停止轮播、释放串口并退出。已经退出时也返回成功。
+- `--restart` 等待旧实例退出后，从调用命令的 EXE 所在目录重新加载配置，按保存的静默启动和自动轮播偏好启动。未运行时直接启动。
+
+退出和重启不弹确认框，请先保存编辑。重启会重置轮播进度。正常返回表示命令已送达、退出已完成或新实例已建立控制通道，串口连接可能仍在进行。失败时查看程序目录下的 `studio_startup.log`。
+
+需要等待命令并检查退出码时，可在 PowerShell 中使用以下写法。退出码 0 表示成功，1 表示执行失败，2 表示参数冲突。
+
+```powershell
+$p = Start-Process -FilePath $exe -ArgumentList '--show' -PassThru
+$p.WaitForExit()
+$p.ExitCode
+```
+
 ## 启动参数
 
 - `--minimized`：启动后直接进入纯 Rust 系统托盘（不创建前端窗口）。

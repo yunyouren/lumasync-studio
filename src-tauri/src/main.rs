@@ -3,6 +3,7 @@
 mod autostart;
 mod broadcaster;
 mod canvas;
+mod instance;
 mod local_api;
 mod power_guard;
 mod programs;
@@ -50,24 +51,6 @@ struct AppState {
     broadcast_status: Arc<Mutex<BroadcastStatus>>,
     api_server: Arc<Mutex<Option<ApiServerHandle>>>,
     quit_requested: Arc<AtomicBool>,
-}
-
-#[cfg(windows)]
-fn acquire_single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
-    use windows::core::w;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-    use windows::Win32::System::Threading::CreateMutexW;
-
-    let handle = unsafe { CreateMutexW(None, false, w!("Local\\LumasyncStudio.SingleInstance")) }.ok()?;
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        return None;
-    }
-    Some(handle)
-}
-
-#[cfg(not(windows))]
-fn acquire_single_instance() -> Option<()> {
-    Some(())
 }
 
 impl AppState {
@@ -314,68 +297,6 @@ fn show_error_dialog(title: &str, message: &str) {
 
 #[cfg(not(windows))]
 fn show_error_dialog(_title: &str, _message: &str) {}
-
-#[cfg(test)]
-const SHOW_EVENT: windows::core::PCWSTR = windows::core::w!("Local\\LumasyncStudio.ShowWindow.Test");
-#[cfg(not(test))]
-const SHOW_EVENT: windows::core::PCWSTR = windows::core::w!("Local\\LumasyncStudio.ShowWindow");
-
-// Open only an existing listener. Older releases hold the mutex without an event.
-fn wake_running_instance() -> bool {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
-    for _ in 0..10 {
-        if let Ok(event) = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, SHOW_EVENT) } {
-            unsafe {
-                let sent = SetEvent(event).is_ok();
-                let _ = CloseHandle(event);
-                return sent;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    false
-}
-
-// Auto-reset queues launches while Tauri is starting.
-fn wake_event() -> windows::core::Result<std::os::windows::io::OwnedHandle> {
-    use std::os::windows::io::FromRawHandle;
-    use windows::Win32::System::Threading::CreateEventW;
-    unsafe {
-        let event = CreateEventW(None, false, false, SHOW_EVENT)?;
-        Ok(std::os::windows::io::OwnedHandle::from_raw_handle(event.0))
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn second_launch_signals_once_without_polling() {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-    use windows::Win32::System::Threading::WaitForSingleObject;
-    let event = wake_event().unwrap();
-    let handle = HANDLE(event.as_raw_handle());
-    assert!(wake_running_instance());
-    assert_eq!(unsafe { WaitForSingleObject(handle, 100) }, WAIT_OBJECT_0);
-    assert_eq!(unsafe { WaitForSingleObject(handle, 0) }, WAIT_TIMEOUT);
-}
-
-fn listen_for_launch(app: AppHandle, event: std::os::windows::io::OwnedHandle) {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
-    std::thread::spawn(move || {
-        let handle = HANDLE(event.as_raw_handle());
-        while unsafe { WaitForSingleObject(handle, INFINITE) } == WAIT_OBJECT_0 {
-            let ui = app.clone();
-            if app.run_on_main_thread(move || {
-                if !ui.state::<AppState>().quit_requested.load(Ordering::SeqCst) {
-                    let _ = show_or_create_main_window(&ui);
-                }
-            }).is_err() { break; }
-        }
-    });
-}
 
 fn set_editor_sleep(win: &tauri::WebviewWindow, asleep: bool) {
     use webview2_com::{Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler};
@@ -916,22 +837,37 @@ fn load_tray_icon() -> TauriImage<'static> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    match instance::parse(&args[1..]) {
+        Err(message) => {
+            log_startup_error(&message);
+            std::process::exit(2);
+        }
+        Ok(Some(control)) => {
+            if let Err(message) = instance::run(control) {
+                log_startup_error(&message);
+                std::process::exit(1);
+            }
+            return;
+        }
+        Ok(None) => {}
+    }
     if args.iter().any(|a| a == "--selftest") {
         std::process::exit(run_selftest());
     }
     let start_minimized = args.iter().any(|a| a == "--minimized");
-    let _single_instance = match acquire_single_instance() {
-        Some(handle) => handle,
-        None => {
+    let _single_instance = match instance::acquire() {
+        Ok(Some(handle)) => handle,
+        Ok(None) => {
             if start_minimized || args.iter().any(|a| a == "--autostart-broadcast") { return; }
-            if wake_running_instance() { return; }
+            if instance::show().is_ok() { return; }
             show_error_dialog("Lumasync Studio 已运行", "正在运行的版本未响应。请退出旧版，再打开新版。");
-            #[cfg(not(windows))]
-            eprintln!("Lumasync Studio 已在运行");
             return;
         }
+        Err(e) => {
+            log_startup_error(&format!("检查单实例失败：{e}"));
+            std::process::exit(1);
+        }
     };
-    let wake = wake_event();
     let autostart_broadcast = args.iter().any(|a| a == "--autostart-broadcast");
     log_startup_error(&format!("启动：托盘={start_minimized} 自动轮播={autostart_broadcast}"));
     let profile_arg = args
@@ -1001,9 +937,8 @@ fn main() {
             pick_folder
         ])
         .setup(move |app| {
-            match wake {
-                Ok(event) => listen_for_launch(app.handle().clone(), event),
-                Err(e) => log_startup_error(&format!("初始化窗口唤醒事件失败：{e}")),
+            if let Err(e) = instance::listen(app.handle().clone()) {
+                log_startup_error(&format!("初始化窗口控制事件失败：{e}"));
             }
             // System tray with dynamic actions
             let show_i = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
