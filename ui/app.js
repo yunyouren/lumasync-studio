@@ -124,11 +124,17 @@ function renderAutostart() {
   $("autostartToggle").checked = !!st.enabled;
   const badge = $("autostartBadge");
   badge.className = "pill-state";
-  if (st.enabled && st.matches_current) {
+  badge.title = "";
+  if (st.disabled_by_windows) {
+    badge.textContent = "系统已禁用";
+    badge.title = "请在任务管理器 → 启动应用中启用 Lumasync Studio";
+    badge.classList.add("warn");
+  } else if (st.enabled && st.matches_current) {
     badge.textContent = st.method === "startup_folder" ? "已开(目录)" : "已开启";
     badge.classList.add("ok");
   } else if (st.enabled) {
-    badge.textContent = "旧路径";
+    badge.textContent = "需检查";
+    badge.title = "启动路径或参数不匹配，关闭后重新开启可修复";
     badge.classList.add("warn");
   } else if (st.error) {
     badge.textContent = "受限";
@@ -575,7 +581,7 @@ async function handleAutostartToggle() {
       setStatus(`无法刷新开机自启状态：${refreshErr?.message || refreshErr}`, true);
       return;
     }
-    if (err && err.permission_denied) {
+    if (desired && err?.permission_denied && !state.autostart.enabled) {
       $("autostartErrText").textContent = err.message || "[WinError 5] 拒绝访问";
       $("autostartModal").classList.remove("hidden");
     } else {
@@ -673,7 +679,7 @@ function wireEvents() {
         state.autostart = await invoke("get_autostart_status");
       } catch (_) {}
       renderAutostart();
-      setStatus(`启动文件夹写入也受限：${err?.message || err}`, true);
+      setStatus(`启动文件夹设置失败：${err?.message || err}`, true);
     }
   };
   $("prepareDragShortcutBtn").onclick = async () => {

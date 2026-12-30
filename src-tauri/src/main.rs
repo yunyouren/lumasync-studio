@@ -282,7 +282,10 @@ fn webview_data_dir() -> std::path::PathBuf {
 fn log_startup_error(msg: &str) {
     let path = app_root().join("studio_startup.log");
     let line = format!("[{}] {msg}\n", chrono::Local::now().to_rfc3339());
-    let _ = std::fs::write(path, line);
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
+    }
 }
 
 #[cfg(windows)]
@@ -622,11 +625,23 @@ fn set_autostart(
     let s = state.current_settings();
     if enabled {
         let m = method.unwrap_or_else(|| "registry".into());
-        autostart::enable(s.start_minimized, s.autostart_broadcast, &m)?;
+        autostart::enable(s.start_minimized, s.autostart_broadcast, &m).inspect_err(|e| {
+            log_startup_error(&format!("自启登记失败：{}", e.message));
+        })?;
     } else {
         autostart::disable()?;
     }
-    Ok(autostart::status(s.start_minimized, s.autostart_broadcast, None))
+    let status = autostart::status(s.start_minimized, s.autostart_broadcast, None);
+    if enabled && (status.disabled_by_windows || !status.matches_current) {
+        let message = if status.disabled_by_windows {
+            "Windows 已禁用启动项，请在任务管理器的「启动应用」中启用 Lumasync Studio"
+        } else {
+            "自启登记未通过验证，请检查启动路径和参数"
+        };
+        log_startup_error(message);
+        return Err(autostart::AutostartError { permission_denied: false, message: message.into() });
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -773,9 +788,11 @@ fn main() {
     if args.iter().any(|a| a == "--selftest") {
         std::process::exit(run_selftest());
     }
+    let start_minimized = args.iter().any(|a| a == "--minimized");
     let _single_instance = match acquire_single_instance() {
         Some(handle) => handle,
         None => {
+            if start_minimized || args.iter().any(|a| a == "--autostart-broadcast") { return; }
             #[cfg(windows)]
             show_error_dialog("Lumasync Studio 已运行", "程序已在系统托盘中运行，请从托盘菜单选择「显示主窗口」。");
             #[cfg(not(windows))]
@@ -783,8 +800,8 @@ fn main() {
             return;
         }
     };
-    let start_minimized = args.iter().any(|a| a == "--minimized");
     let autostart_broadcast = args.iter().any(|a| a == "--autostart-broadcast");
+    log_startup_error(&format!("启动：托盘={start_minimized} 自动轮播={autostart_broadcast}"));
     let profile_arg = args
         .windows(2)
         .find(|w| w[0] == "--profile")
@@ -938,11 +955,11 @@ fn main() {
                 })
                 .build(app);
 
-            if let Err(e) = tray_res {
+            if let Err(e) = &tray_res {
                 log_startup_error(&format!("系统托盘初始化失败：{e}"));
             }
 
-            if !start_minimized {
+            if !start_minimized || tray_res.is_err() {
                 let _ = show_or_create_main_window(app.handle());
             }
             Ok(())

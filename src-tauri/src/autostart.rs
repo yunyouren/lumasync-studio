@@ -12,6 +12,7 @@ use winreg::RegKey;
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE_NAME: &str = "LumasyncStudio";
 const SHORTCUT_NAME: &str = "LumasyncStudio.lnk";
+const LEGACY_NAME: &str = "LumasyncStudio_开机自启.lnk";
 const OFFICIAL_VALUE_NAME: &str = "MyLauncher";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -19,6 +20,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct AutostartStatus {
     pub supported: bool,
     pub enabled: bool,
+    pub disabled_by_windows: bool,
     pub method: Option<String>, // "registry" | "startup_folder" | "both"
     pub command: Option<String>,
     pub expected: String,
@@ -65,6 +67,21 @@ pub fn shortcut_path(folder: Option<&Path>) -> PathBuf {
         .map(Path::to_path_buf)
         .unwrap_or_else(startup_folder)
         .join(SHORTCUT_NAME)
+}
+
+fn existing_shortcut(folder: Option<&Path>) -> PathBuf {
+    let path = shortcut_path(folder);
+    let legacy = path.with_file_name(LEGACY_NAME);
+    if !path.exists() && legacy.is_file() { legacy } else { path }
+}
+
+// Read Explorer's per-user state only. Never override a Task Manager disable.
+fn disabled_by_windows(group: &str, name: &str) -> bool {
+    let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\{group}");
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(key, KEY_READ)
+        .and_then(|key| key.get_raw_value(name))
+        .is_ok_and(|v| matches!(v.bytes.first(), Some(3 | 7)))
 }
 
 pub fn expected_parts(minimized: bool, autostart_broadcast: bool) -> (String, String, String) {
@@ -165,7 +182,7 @@ fn read_shortcut(path: &Path) -> Option<(String, String)> {
         Some((t, a))
     });
     if let Ok(mut c) = cache().lock() {
-        c.insert(key, parsed.clone());
+        if parsed.is_some() { c.insert(key, parsed.clone()); }
     }
     parsed
 }
@@ -176,7 +193,7 @@ pub fn create_startup_shortcut(
     folder: Option<&Path>,
 ) -> Result<PathBuf, AutostartError> {
     let (target, args, workdir) = expected_parts(minimized, autostart_broadcast);
-    let lnk = shortcut_path(folder);
+    let lnk = existing_shortcut(folder);
     if let Some(parent) = lnk.parent() {
         std::fs::create_dir_all(parent).map_err(|e| AutostartError {
             permission_denied: e.kind() == std::io::ErrorKind::PermissionDenied,
@@ -206,7 +223,7 @@ pub fn create_startup_shortcut(
             || msg.contains("UnauthorizedAccess")
             || msg.contains("PermissionDenied");
         let clean = if denied {
-            "启动文件夹写入被安全软件拦截（UnauthorizedAccessException），请在火绒信任区放行 LumasyncStudio.exe，或点击「生成快捷方式并打开目录」手动拖入。".into()
+            "启动文件夹拒绝写入，请检查当前用户的目录权限。".into()
         } else {
             format!("创建启动快捷方式失败：{msg}")
         };
@@ -234,7 +251,7 @@ pub fn create_local_shortcut(
     target_dir: &Path,
 ) -> Result<PathBuf, AutostartError> {
     let (target, args, workdir) = expected_parts(minimized, autostart_broadcast);
-    let lnk = target_dir.join("LumasyncStudio_开机自启.lnk");
+    let lnk = target_dir.join(SHORTCUT_NAME);
     let script = format!(
         "$ErrorActionPreference = 'Stop'; \
          $sh = New-Object -ComObject WScript.Shell; \
@@ -264,12 +281,13 @@ pub fn create_local_shortcut(
     Ok(lnk)
 }
 
-pub fn remove_startup_shortcut(folder: Option<&Path>) -> bool {
-    remove_startup_shortcut_checked(folder).unwrap_or(false)
+fn remove_startup_shortcut_checked(folder: Option<&Path>) -> Result<bool, AutostartError> {
+    let path = shortcut_path(folder);
+    let removed = remove_link(&path)?;
+    Ok(remove_link(&path.with_file_name(LEGACY_NAME))? || removed)
 }
 
-fn remove_startup_shortcut_checked(folder: Option<&Path>) -> Result<bool, AutostartError> {
-    let lnk = shortcut_path(folder);
+fn remove_link(lnk: &Path) -> Result<bool, AutostartError> {
     let metadata = match std::fs::symlink_metadata(&lnk) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -304,7 +322,7 @@ pub fn status(minimized: bool, autostart_broadcast: bool, folder: Option<&Path>)
     let (exp_target, exp_args, _) = expected_parts(minimized, autostart_broadcast);
     let expected = expected_command(minimized, autostart_broadcast);
 
-    let lnk = shortcut_path(folder);
+    let lnk = existing_shortcut(folder);
     let sc_exists = lnk.is_file();
     let sc_info = if sc_exists { read_shortcut(&lnk) } else { None };
     let sc_cmd = sc_info.as_ref().map(|(t, a)| {
@@ -330,6 +348,10 @@ pub fn status(minimized: bool, autostart_broadcast: bool, folder: Option<&Path>)
         })
         .unwrap_or(false);
 
+    let reg_disabled = command.is_some() && disabled_by_windows("Run", VALUE_NAME);
+    let sc_disabled = sc_exists && folder.is_none()
+        && disabled_by_windows("StartupFolder", lnk.file_name().and_then(|s| s.to_str()).unwrap_or(SHORTCUT_NAME));
+    let usable = (reg_matches && !reg_disabled) || (sc_matches && !sc_disabled);
     let method = match (command.is_some(), sc_exists) {
         (true, true) => Some("both".into()),
         (true, false) => Some("registry".into()),
@@ -340,6 +362,7 @@ pub fn status(minimized: bool, autostart_broadcast: bool, folder: Option<&Path>)
     AutostartStatus {
         supported: true,
         enabled: command.is_some() || sc_exists,
+        disabled_by_windows: !usable && (reg_disabled || sc_disabled),
         method,
         command,
         expected,
@@ -359,6 +382,13 @@ pub fn enable(
 ) -> Result<String, AutostartError> {
     if method == "startup_folder" {
         let p = create_startup_shortcut(minimized, autostart_broadcast, None)?;
+        let (target, args, _) = expected_parts(minimized, autostart_broadcast);
+        if !read_shortcut(&p).is_some_and(|(t, a)| t.eq_ignore_ascii_case(&target) && a == args) {
+            return Err(AutostartError {
+                permission_denied: false,
+                message: "启动快捷方式回读失败，请检查目标路径和参数".into(),
+            });
+        }
         return Ok(p.to_string_lossy().to_string());
     }
     let command = expected_command(minimized, autostart_broadcast);
@@ -376,6 +406,13 @@ pub fn enable(
             || e.raw_os_error() == Some(5),
         message: format!("[WinError {:?}] {e}", e.raw_os_error()),
     })?;
+    let (actual, error) = read_reg_value(VALUE_NAME);
+    if actual.as_deref() != Some(command.as_str()) {
+        return Err(AutostartError {
+            permission_denied: actual.is_none(),
+            message: error.unwrap_or_else(|| "启动项回读不一致，请检查 Windows 启动应用".into()),
+        });
+    }
     Ok(command)
 }
 
@@ -387,7 +424,7 @@ pub fn refresh_existing(minimized: bool, autostart_broadcast: bool) -> Result<bo
             message: format!("读取开机自启注册表失败：{error}"),
         });
     }
-    let startup_shortcut = shortcut_path(None).is_file();
+    let startup_shortcut = existing_shortcut(None).is_file();
     if registry.is_none() && !startup_shortcut {
         return Ok(false);
     }
@@ -395,7 +432,7 @@ pub fn refresh_existing(minimized: bool, autostart_broadcast: bool) -> Result<bo
         enable(minimized, autostart_broadcast, "registry")?;
     }
     if startup_shortcut {
-        create_startup_shortcut(minimized, autostart_broadcast, None)?;
+        enable(minimized, autostart_broadcast, "startup_folder")?;
     }
     Ok(true)
 }
@@ -435,7 +472,7 @@ pub fn disable() -> Result<bool, AutostartError> {
             message: format!("验证开机自启状态失败：{error}"),
         });
     }
-    if remaining.is_some() || shortcut_path(None).exists() {
+    if remaining.is_some() || existing_shortcut(None).exists() {
         return Err(AutostartError {
             permission_denied: false,
             message: "开机自启项目仍然存在，未能确认关闭成功".into(),
@@ -464,7 +501,14 @@ mod tests {
         assert!(st.shortcut_exists);
         assert!(st.enabled);
         assert!(st.matches_current, "expected={} sc={:?}", st.expected, st.shortcut_command);
-        assert!(remove_startup_shortcut(Some(&dir)));
+        let legacy = dir.join(LEGACY_NAME);
+        std::fs::rename(&lnk, &legacy).unwrap();
+        let old = status(true, true, Some(&dir));
+        assert!(old.shortcut_exists && old.matches_current);
+        assert_eq!(old.shortcut_path, legacy.to_string_lossy());
+        std::fs::copy(&legacy, &lnk).unwrap();
+        assert!(remove_startup_shortcut_checked(Some(&dir)).unwrap());
+        assert!(!lnk.exists() && !legacy.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

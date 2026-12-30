@@ -135,6 +135,7 @@ pub fn spawn_broadcaster(
                     Ok((scr, fw))
                 }) {
                     Ok((mut screen, firmware)) => {
+                        crate::log_startup_error(&format!("小屏已连接：{}", screen.port_name));
                         backoff = 1.0;
                         let theme_now = ScreenTheme::from_id(&settings.theme, &settings.wallpaper_path);
                         let (mut blanked, eff) = compute_screen_policy(
@@ -442,6 +443,9 @@ pub fn spawn_broadcaster(
                             s.error = Some(e.clone());
                             s.message = format!("未连接，{backoff:.0}s 后重试：{e}");
                         });
+                        if backoff == 1.0 {
+                            crate::log_startup_error(&format!("小屏连接失败，将自动重试：{e}"));
+                        }
                         let deadline = Instant::now() + Duration::from_secs_f64(backoff);
                         while Instant::now() < deadline && !stop {
                             if let Ok(BroadcastCmd::Stop) = rx.try_recv() {
