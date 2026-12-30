@@ -457,23 +457,37 @@ pub struct MediaSnapshot {
     pub artist: String,
     pub album: String,
     pub status: String,
-    pub position: f64,
-    pub start: f64,
-    pub end: f64,
-    pub captured_at: Instant,
+    pub timeline: Option<MediaTimeline>,
     pub cover: Option<Arc<RgbaImage>>,
 }
 
-impl MediaSnapshot {
-    pub fn extrapolated_position(&self) -> f64 {
-        let mut pos = self.position;
-        if self.status == "Playing" {
-            pos += self.captured_at.elapsed().as_secs_f64();
+#[derive(Debug, Clone)]
+pub struct MediaTimeline {
+    elapsed: f64,
+    duration: f64,
+    rate: f64,
+    captured_at: Instant,
+}
+
+impl MediaTimeline {
+    fn new(start: f64, end: f64, max_seek: f64, position: f64, age: f64, rate: f64) -> Option<Self> {
+        let limit = if end > start { end } else { max_seek };
+        // Some players publish metadata but leave the entire SMTC timeline at zero.
+        if limit <= start || position < start || position > limit {
+            return None;
         }
-        if self.end > 0.0 {
-            pos = pos.min(self.end);
-        }
-        pos.max(0.0)
+        let duration = limit - start;
+        let rate = if rate.is_finite() && rate >= 0.0 { rate } else { 1.0 };
+        let remaining = limit - position;
+        let advance = age.max(0.0) * rate;
+        // Ignore uninitialized or stale timestamps from an earlier track.
+        let elapsed = position - start + if advance <= remaining + 1.0 { advance } else { 0.0 };
+        Some(Self { elapsed, duration, rate, captured_at: Instant::now() })
+    }
+
+    pub fn progress(&self) -> (f64, f64) {
+        let elapsed = self.elapsed + self.captured_at.elapsed().as_secs_f64() * self.rate;
+        (elapsed.min(self.duration), self.duration)
     }
 }
 
@@ -574,22 +588,15 @@ fn read_thumbnail_rgba(
     let mut bytes = vec![0u8; loaded as usize];
     reader.ReadBytes(&mut bytes).ok()?;
     let img = image::load_from_memory(&bytes).ok()?;
-    let rgba = img.to_rgba8();
-    // Shrink huge covers once on the background thread
-    if rgba.width() > 256 || rgba.height() > 256 {
-        Some(image::imageops::resize(
-            &rgba,
-            256,
-            256,
-            image::imageops::FilterType::Triangle,
-        ))
-    } else {
-        Some(rgba)
-    }
+    // Crop before scaling. The card needs exactly 112 × 112 pixels at 2×.
+    let side = img.width().min(img.height());
+    if side == 0 { return None; }
+    let square = img.crop_imm((img.width() - side) / 2, (img.height() - side) / 2, side, side);
+    Some(square.resize_exact(224, 224, image::imageops::FilterType::Lanczos3).to_rgba8())
 }
 
 #[cfg(windows)]
-fn query_smtc_once(last_cover: &mut (String, Option<Arc<RgbaImage>>)) -> Option<MediaSnapshot> {
+fn query_smtc_once(last_cover: &mut (String, Option<Arc<RgbaImage>>, Instant)) -> Option<MediaSnapshot> {
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -605,7 +612,7 @@ fn query_smtc_once(last_cover: &mut (String, Option<Arc<RgbaImage>>)) -> Option<
     for i in 0..sessions.Size().unwrap_or(0) {
         let Ok(session) = sessions.GetAt(i) else { continue };
         let Ok(playback) = session.GetPlaybackInfo() else { continue };
-        let Ok(timeline) = session.GetTimelineProperties() else { continue };
+
         let Ok(props_op) = session.TryGetMediaPropertiesAsync() else { continue };
         let Ok(props) = props_op.get() else { continue };
 
@@ -639,19 +646,36 @@ fn query_smtc_once(last_cover: &mut (String, Option<Arc<RgbaImage>>)) -> Option<
         }
         best_rank = rank;
         let cover_key = format!("{app}|{title}|{artist}|{album}");
-        let cover = if last_cover.0 == cover_key {
+        let cover = if last_cover.0 == cover_key
+            && (last_cover.1.is_some() || last_cover.2.elapsed() < Duration::from_secs(5))
+        {
             last_cover.1.clone()
         } else {
             // Fit artwork once per track instead of cloning and resampling on every frame.
-            let fetched = read_thumbnail_rgba(&props).filter(|img| img.width() > 0 && img.height() > 0)
-                .map(|img| Arc::new(crate::canvas::Canvas2x::cover_image(&img, 224, 224)));
+            let fetched = read_thumbnail_rgba(&props).map(Arc::new);
             last_cover.0 = cover_key;
             last_cover.1 = fetched.clone();
+            last_cover.2 = Instant::now();
             fetched
         };
-        let pos = timeline.Position().map(|d| d.Duration as f64 / 10_000_000.0).unwrap_or(0.0);
-        let start = timeline.StartTime().map(|d| d.Duration as f64 / 10_000_000.0).unwrap_or(0.0);
-        let end = timeline.EndTime().map(|d| d.Duration as f64 / 10_000_000.0).unwrap_or(0.0);
+        let timeline = session.GetTimelineProperties().ok().and_then(|t| {
+            let seconds = |ticks: i64| ticks as f64 / 10_000_000.0;
+            let start = t.StartTime().map(|v| seconds(v.Duration)).unwrap_or(0.0);
+            let end = t.EndTime().map(|v| seconds(v.Duration)).unwrap_or(start);
+            let max_seek = t.MaxSeekTime().map(|v| seconds(v.Duration)).unwrap_or(start);
+            let position = seconds(t.Position().ok()?.Duration);
+            let rate = if status == "Playing" {
+                playback.PlaybackRate().and_then(|v| v.Value()).unwrap_or(1.0)
+            } else {
+                0.0
+            };
+            // WinRT timestamps count 100 ns ticks since 1601, unlike Unix time.
+            let age = t.LastUpdatedTime().ok().filter(|v| v.UniversalTime > 0)
+                .and_then(|v| Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs_f64()
+                    - seconds(v.UniversalTime - 116_444_736_000_000_000)))
+                .unwrap_or(0.0);
+            MediaTimeline::new(start, end, max_seek, position, age, rate)
+        });
 
         best = Some(MediaSnapshot {
             app_name: app_display_name(&app),
@@ -659,10 +683,7 @@ fn query_smtc_once(last_cover: &mut (String, Option<Arc<RgbaImage>>)) -> Option<
             artist,
             album,
             status: status.into(),
-            position: pos,
-            start,
-            end,
-            captured_at: Instant::now(),
+            timeline,
             cover,
         });
     }
@@ -690,7 +711,7 @@ impl MediaTelemetry {
                         windows::Win32::System::Com::COINIT_MULTITHREADED,
                     );
                 }
-                let mut last_cover: (String, Option<Arc<RgbaImage>>) = (String::new(), None);
+                let mut last_cover = (String::new(), None, Instant::now());
                 while requests.recv().is_ok() {
                     #[cfg(windows)]
                     let snap = query_smtc_once(&mut last_cover);
@@ -820,6 +841,25 @@ mod tests {
         assert!((0.0..=100.).contains(&direct.util));
         assert!((direct.temp - fallback.temp).abs() < 10.);
         assert!(direct.mem_used_mb <= direct.mem_total_mb);
+    }
+
+    #[test]
+    fn missing_and_out_of_range_media_times_are_not_progress() {
+        assert!(MediaTimeline::new(0., 0., 0., 0., 0., 1.).is_none());
+        assert!(MediaTimeline::new(20., 150., 0., 19., 1., 1.).is_none());
+        assert!(MediaTimeline::new(0., 150., 0., 151., 1., 1.).is_none());
+    }
+
+    #[test]
+    fn media_time_tracks_offsets_pause_rate_and_seek_limit() {
+        let paused = MediaTimeline::new(10., 0., 190., 40., 12., 0.).unwrap();
+        assert_eq!(paused.progress(), (30., 180.));
+        let playing = MediaTimeline::new(10., 190., 0., 40., 2., 1.5).unwrap();
+        assert_eq!(playing.elapsed, 33.);
+        let stale = MediaTimeline::new(0., 190., 0., 40., 999., 1.).unwrap();
+        assert_eq!(stale.elapsed, 40.);
+        let ended = MediaTimeline::new(0., 190., 0., 190., 0., 1.).unwrap();
+        assert_eq!(ended.progress(), (190., 190.));
     }
 
     #[test]

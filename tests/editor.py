@@ -102,6 +102,7 @@ def run():
         page.wait_for_selector("#thumb-2[src]")
         layout()
         capture("compact")
+        assert "小屏当前显示 · 晨间卡片" in el("#activeBroadcastLabel").inner_text()
         assert count("get_page_thumbnails") == 1
         first = '[data-key="title"]'
         page.fill(first, "新的文案")

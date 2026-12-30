@@ -771,7 +771,7 @@ async function pollStatus() {
         $("connSub").textContent = st.error || "重试中…";
       }
       $("activeBroadcastLabel").textContent = st.blanked ? "护屏中" : !st.connected ? "等待连接" :
-        st.active_page_name ? `正在播放 · ${st.active_page_name}${st.locked ? "（已锁定）" : ""}` : "准备播放";
+        st.active_page_name ? `小屏当前显示 · ${st.active_page_name}${st.locked ? "（已锁定）" : ""}` : "准备播放";
     } else {
       runBtn.textContent = "▶ 开始轮播";
       runBtn.classList.remove("stop");

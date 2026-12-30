@@ -142,7 +142,7 @@ pub fn builtin_schemas() -> Vec<ProgramSchema> {
             category: "媒体".into(),
             version: "3.0".into(),
             author: "Lumasync Studio".into(),
-            description: "原生 WinRT SMTC 读取当前媒体：自动展示圆角专辑封面、动态频谱条、进度与 LRCLIB 同步歌词。".into(),
+            description: "显示封面和歌曲信息。播放器提供时间轴时可显示进度和同步歌词。".into(),
             refresh_interval: 0.25,
             fields: vec![field("lyrics", "启用同步歌词（LRCLIB）", "bool", Value::Bool(true), "")],
             source: "内置 (Rust)".into(),
@@ -852,40 +852,26 @@ impl RenderContext {
         c.fill_theme_bg(theme);
         let enable_lyrics = get_bool(s, "lyrics", true);
         let Some(media) = self.media.snapshot() else {
-            c.draw_badge(14.0, 11.0, "NOW PLAYING", theme.track, theme.text_secondary);
-            c.fill_rounded_rect(18.0, 44.0, 74.0, 74.0, 12.0, theme.card_fill);
-            c.stroke_rounded_rect(18.0, 44.0, 74.0, 74.0, 12.0, 1.0, theme.card_border);
-            c.draw_text_center(55.0, 92.0, "♪", 36.0, FontRole::Bold, theme.text_muted);
-            c.draw_text(108.0, 74.0, "暂无媒体正在播放", 20.0, FontRole::Bold, theme.text_primary);
-            c.draw_text(
-                108.0,
-                98.0,
-                "打开音乐、视频或浏览器播放后将自动同步封面与歌词",
-                11.5,
-                FontRole::Regular,
-                theme.text_muted,
-            );
+            c.draw_text_center(214.0, 77.0, "暂无媒体播放", 17.0, FontRole::Bold, theme.text_secondary);
             return c;
         };
 
+        let progress = media.timeline.as_ref().map(|timeline| timeline.progress());
+        let lyric = progress.filter(|_| enable_lyrics && !media.artist.is_empty())
+            .and_then(|(elapsed, duration)| self.media.lyric_for(&media.title, &media.artist, duration, elapsed));
+        Self::draw_track(&mut c, theme, &media, progress, lyric.as_deref());
+        c
+    }
+
+    fn draw_track(
+        c: &mut Canvas2x,
+        theme: &ScreenTheme,
+        media: &crate::telemetry::MediaSnapshot,
+        progress: Option<(f64, f64)>,
+        lyric: Option<&str>,
+    ) {
         let playing = media.status == "Playing";
-        let pos = media.extrapolated_position();
-        let dur = (media.end - media.start).max(0.0);
-        let rel = (pos - media.start).max(0.0);
-
-        let badge_text = if playing { "NOW PLAYING" } else { "PAUSED" };
-        let badge_fill = if playing {
-            theme.accent_primary
-        } else {
-            theme.track
-        };
-        let badge_fg = if playing {
-            theme.badge_fg_dark
-        } else {
-            theme.text_secondary
-        };
-
-        // Left album art card (or monogram fallback)
+        // Album art with a font-independent fallback
         let art_x = 14.0;
         let art_y = 14.0;
         let art_s = 112.0;
@@ -895,102 +881,61 @@ impl RenderContext {
         } else {
             c.fill_rounded_rect(art_x, art_y, art_s, art_s, 12.0, theme.card_fill);
             c.stroke_rounded_rect(art_x, art_y, art_s, art_s, 12.0, 1.0, theme.card_border);
-            let sym = if playing { "♫" } else { "♪" };
-            c.draw_text_center(
-                art_x + art_s * 0.5,
-                art_y + 72.0,
-                sym,
-                46.0,
-                FontRole::Bold,
-                if playing { theme.accent_secondary } else { theme.text_muted },
-            );
+            let ink = if playing { theme.accent_secondary } else { theme.text_secondary };
+            c.fill_rounded_rect(58., 46., 34., 9., 2., ink);
+            for x in [58., 87.] {
+                c.fill_rect(x, 51., 5., 34., ink);
+                c.fill_circle(x - 3., 85., 8., ink);
+            }
         }
 
-        // Right content area
         let tx = 140.0;
         let tw = 274.0;
-        c.draw_badge(tx, 14.0, badge_text, badge_fill, badge_fg);
-        let app_fit = c.fonts.ellipsize(&media.app_name.to_uppercase(), 9.5, FontRole::Mono, 110.0);
-        c.draw_text_right(414.0, 26.0, &app_fit, 9.5, FontRole::Mono, theme.text_muted);
+        let source = match media.status.as_str() {
+            "Paused" => format!("已暂停 · {}", media.app_name),
+            "Stopped" => format!("已停止 · {}", media.app_name),
+            _ => media.app_name.clone(),
+        };
+        let source = c.fonts.ellipsize(&source, 10.0, FontRole::Regular, 108.0);
+        let title_width = tw - c.fonts.measure(&source, 10.0, FontRole::Regular) - 10.0;
+        let title = if media.title.is_empty() { "未知曲目" } else { &media.title };
+        let title = c.fonts.ellipsize(title, 20.0, FontRole::Bold, title_width);
+        let sub = [media.artist.as_str(), media.album.as_str()].into_iter()
+            .filter(|t| !t.trim().is_empty() && *t != media.title)
+            .collect::<Vec<_>>().join("  ·  ");
+        let sub = c.fonts.ellipsize(&sub, 13.0, FontRole::Regular, tw);
+        let y = match (progress, lyric) {
+            (None, _) if sub.is_empty() => 77.0,
+            (None, _) => 63.0,
+            (_, None) => 48.0,
+            _ => 35.0,
+        };
+        c.draw_text(tx, y, &title, 20.0, FontRole::Bold, theme.text_primary);
+        c.draw_text_right(414.0, y - 3.0, &source, 10.0, FontRole::Regular, theme.text_secondary);
+        c.draw_text(tx, y + 23.0, &sub, 13.0, FontRole::Regular, theme.text_secondary);
+        if let Some(line) = lyric {
+            let line = c.fonts.ellipsize(line, 14.0, FontRole::Bold, tw);
+            c.draw_text(tx, 91.0, &line, 14.0, FontRole::Bold, theme.text_primary);
+        }
 
-        // Animated spectrum bars
-        let t_anim = self.started_at.elapsed().as_secs_f32();
-        let bx = 354.0;
-        for i in 0..10 {
-            let amp = if playing {
-                0.3 + 0.7 * ((t_anim * (4.2 + i as f32 * 0.45) + i as f32 * 1.1).sin() * 0.5 + 0.5)
-            } else {
-                0.18
+        if let Some((elapsed, duration)) = progress {
+            let time = |seconds: f64| {
+                let n = seconds as u64;
+                if n >= 3600 {
+                    format!("{}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60)
+                } else {
+                    format!("{}:{:02}", n / 60, n % 60)
+                }
             };
-            let bh = 3.0 + amp * 13.0;
-            c.fill_rounded_rect(
-                bx + i as f32 * 6.0,
-                60.0 - bh,
-                3.2,
-                bh,
-                1.5,
-                if playing { theme.accent_secondary } else { theme.text_muted },
-            );
+            let left = time(elapsed);
+            let right = time(duration);
+            let x = tx + c.fonts.measure(&left, 10.5, FontRole::Mono) + 8.0;
+            let end = 414.0 - c.fonts.measure(&right, 10.5, FontRole::Mono) - 8.0;
+            c.draw_text(tx, 122.0, &left, 10.5, FontRole::Mono, theme.text_secondary);
+            c.draw_text_right(414.0, 122.0, &right, 10.5, FontRole::Mono, theme.text_secondary);
+            c.draw_progress_bar(x, 116.0, end - x, 4.0, (elapsed / duration) as f32,
+                theme.track, theme.accent_secondary);
         }
-
-        let title = c.fonts.ellipsize(&media.title, 18.0, FontRole::Bold, 206.0);
-        c.draw_text(tx, 58.0, &title, 18.0, FontRole::Bold, theme.text_primary);
-
-        let sub = if !media.artist.is_empty() && !media.album.is_empty() {
-            format!("{}  ·  {}", media.artist, media.album)
-        } else if !media.artist.is_empty() {
-            media.artist.clone()
-        } else {
-            media.app_name.clone()
-        };
-        let sub_fit = c.fonts.ellipsize(&sub, 11.5, FontRole::Regular, tw);
-        c.draw_text(tx, 77.0, &sub_fit, 11.5, FontRole::Regular, theme.text_secondary);
-
-        let lyric_line = if enable_lyrics && !media.artist.is_empty() {
-            self.media.lyric_for(&media.title, &media.artist, dur, rel)
-        } else {
-            None
-        };
-        if let Some(line) = lyric_line {
-            let lf = c.fonts.ellipsize(&line, 13.5, FontRole::Bold, tw);
-            c.draw_text(
-                tx,
-                99.0,
-                &lf,
-                13.5,
-                FontRole::Bold,
-                if playing { theme.accent_secondary } else { theme.text_secondary },
-            );
-        } else if !media.artist.is_empty() && enable_lyrics {
-            c.draw_text(tx, 98.0, "正在同步歌词…", 11.0, FontRole::Regular, theme.text_muted);
-        } else {
-            c.draw_text(tx, 98.0, "无同步歌词元数据", 11.0, FontRole::Regular, theme.text_muted);
-        }
-
-        // Progress bar
-        let frac = if media.end > 0.0 {
-            (pos / media.end).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        c.draw_progress_bar(
-            tx,
-            111.0,
-            tw,
-            5.0,
-            frac,
-            theme.track,
-            if playing { theme.accent_secondary } else { theme.text_muted },
-        );
-        let fmt_t = |sec: f64| {
-            let v = sec.max(0.0) as u64;
-            format!("{}:{:02}", v / 60, v % 60)
-        };
-        c.draw_text(tx, 128.0, &fmt_t(pos), 9.5, FontRole::Mono, theme.text_muted);
-        if media.end > 0.0 {
-            c.draw_text_right(414.0, 128.0, &fmt_t(media.end), 9.5, FontRole::Mono, theme.text_muted);
-        }
-        c
     }
 
     // ------------------------------------------------------------------ 4. Focus Timer
@@ -1340,6 +1285,47 @@ fn get_f64(s: &Map<String, Value>, key: &str, default: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an active Windows media session"]
+    fn live_media_card() {
+        let ctx = RenderContext::new("sans".into());
+        let media = (0..50).find_map(|_| {
+            let snap = ctx.media.snapshot();
+            if snap.is_none() { std::thread::sleep(Duration::from_millis(100)); }
+            snap
+        }).expect("no active media session");
+        println!("source={} state={} timeline={} cover={:?}", media.app_name, media.status,
+            media.timeline.is_some(), media.cover.as_ref().map(|img| img.dimensions()));
+        let mut settings = Map::new();
+        settings.insert("lyrics".into(), Value::Bool(false));
+        let card = ctx.render_now_playing(&settings, &ScreenTheme::from_id("warm", ""));
+        assert_eq!(card.to_rgb888().len(), 428 * 140 * 3);
+    }
+
+    #[test]
+    fn music_card_handles_missing_progress_and_lyrics() {
+        let fonts = FontBank::load();
+        let theme = ScreenTheme::from_id("warm", "");
+        let media = crate::telemetry::MediaSnapshot {
+            app_name: "网易云音乐".into(), title: "远方".into(), artist: "示例歌手".into(),
+            album: String::new(), status: "Playing".into(), timeline: None, cover: None,
+        };
+        let draw = |name: &str, progress, lyric: Option<&str>| {
+            let mut card = Canvas2x::new(fonts.clone());
+            card.fill_theme_bg(&theme);
+            RenderContext::draw_track(&mut card, &theme, &media, progress, lyric);
+            if let Ok(dir) = std::env::var("STUDIO_SCREENSHOTS") {
+                std::fs::write(std::path::Path::new(&dir).join(name), card.to_png_bytes()).unwrap();
+            }
+            card
+        };
+        let idle = draw("no-time.png", None, None);
+        let timed = draw("progress.png", Some((84., 272.)), None);
+        let line = draw("lyric.png", Some((84., 272.)), Some("同步歌词示例"));
+        assert!(idle.pixmap.data() != timed.pixmap.data());
+        assert!(timed.pixmap.data() != line.pixmap.data());
+    }
 
     #[test]
     fn cached_background_matches_original_pixels() {
