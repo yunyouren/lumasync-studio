@@ -9,6 +9,7 @@ mod instance;
 mod local_api;
 mod nvml;
 mod placement;
+mod power_events;
 mod power_guard;
 mod programs;
 mod protocol;
@@ -1053,6 +1054,7 @@ fn main() {
             }
 
             let state = app.state::<AppState>();
+            app.manage(power_events::Notifications::register(&state.broadcast));
             state.restart_api();
             if autostart_broadcast {
                 state.start_broadcast_inner(None);

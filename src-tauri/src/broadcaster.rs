@@ -22,6 +22,8 @@ pub enum BroadcastCmd {
     SelectPage(usize),
     SetLock(bool),
     Refresh,
+    BeforeSleep(Sender<()>),
+    Resume,
     Notify {
         title: String,
         body: String,
@@ -188,7 +190,7 @@ impl Playback {
                 self.locked = value;
                 self.started = Instant::now();
             }
-            BroadcastCmd::Refresh => {}
+            BroadcastCmd::Refresh | BroadcastCmd::BeforeSleep(_) | BroadcastCmd::Resume => {}
             BroadcastCmd::Notify {
                 title,
                 body,
@@ -292,12 +294,24 @@ fn run(
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        let mut sleep_ack = None;
         if let Some(first) = pending {
             let old_port = player.settings.port.clone();
             let old_lock = player.locked;
             let mut settings_changed = false;
             let mut redraw = false;
             for cmd in std::iter::once(first).chain(rx.try_iter()) {
+                if let BroadcastCmd::BeforeSleep(done) = cmd {
+                    sleep_ack = Some(done);
+                    continue;
+                }
+                if matches!(cmd, BroadcastCmd::Resume) {
+                    // A USB reset during sleep can invalidate both the serial handle
+                    // and the device's brightness, even if the desktop is still dark.
+                    screen = None;
+                    retry_at = Instant::now();
+                    retry = Duration::from_secs(1);
+                }
                 redraw |= !matches!(
                     cmd,
                     BroadcastCmd::SetBrightness(_) | BroadcastCmd::SetLock(_)
@@ -361,14 +375,15 @@ fn run(
                     None,
                     None,
                 );
+                let blank = blank || effective == 0 || crate::power_events::should_blank(player.settings.follow_display);
                 let effective = if blank { 0 } else { effective };
                 if initial || blank != blanked || brightness != Some(effective) {
-                    if !blank {
-                        screen.set_brightness(effective)?;
-                    }
-                    if blank || initial {
+                    // A clear alone does not confirm the hardware brightness setting.
+                    let level = screen.set_brightness(effective);
+                    if blank || (initial && level.is_ok()) {
                         screen.clear()?;
                     }
+                    level?;
                     if blank != blanked {
                         screen.invalidate_cache();
                         last_frame = None;
@@ -390,7 +405,7 @@ fn run(
                         s.blanked = blank;
                         s.effective_brightness = effective;
                         s.message = if blank {
-                            "锁屏保护：已熄屏".into()
+                            "小屏已调至零亮度并清屏".into()
                         } else if effective < player.profile.brightness {
                             format!("护屏降亮：{effective}%")
                         } else {
@@ -472,10 +487,14 @@ fn run(
             wake = wake.min(frame_due);
             Ok(())
         })();
+        if let Some(done) = sleep_ack {
+            let _ = done.send(());
+        }
         if let Err(e) = result {
             screen = None;
             update(&|s| {
                 s.connected = false;
+                s.blanked = false;
                 s.reconnecting = true;
                 s.error = Some(e.clone());
                 s.effective_brightness = 0;

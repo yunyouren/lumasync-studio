@@ -154,7 +154,7 @@ pub fn builtin_schemas() -> Vec<ProgramSchema> {
             version: "3.0".into(),
             author: "Lumasync Studio".into(),
             description: "圆环进度、轮次与任务名称；支持暂停/继续、重置与跳过阶段。".into(),
-            refresh_interval: 0.2,
+            refresh_interval: 1.0,
             fields: vec![
                 FieldDef {
                     key: "focus_minutes".into(),
@@ -387,6 +387,7 @@ pub struct FrameKey {
     settings: Map<String, Value>,
     theme: String,
     system: Option<(NaiveDateTime, crate::telemetry::SystemSnapshot)>,
+    focus: Option<(u64, bool)>,
     photo: Option<(u64, usize)>,
     wallpaper: Option<(String, Option<gallery::Version>)>,
     clock: Option<(NaiveDateTime, String, Option<crate::telemetry::WeatherData>)>,
@@ -524,6 +525,7 @@ impl RenderContext {
         let mut system = None;
         let mut photo = None;
         let mut clock = None;
+        let mut focus = None;
         let stable = match page.program.as_str() {
             "gallery" => {
                 let path = get_str(&page.settings, "path", "demo_poster.png");
@@ -537,6 +539,16 @@ impl RenderContext {
                 let time = Local::now().naive_local().with_nanosecond(0).unwrap();
                 let gpu = get_bool(&page.settings, "show_gpu", true);
                 system = Some((time, self.system.snapshot(gpu)));
+                true
+            }
+            "focus_timer" => {
+                let mut timers = self.focus_map.lock().unwrap();
+                let timer = timers.entry(page.id.clone()).or_default();
+                let elapsed = timer.elapsed();
+                focus = Some((elapsed.floor() as u64, timer.paused));
+                if !timer.paused {
+                    due = timer.started_at + Duration::from_secs(elapsed.floor() as u64 + 1);
+                }
                 true
             }
             "custom_card" => true,
@@ -563,6 +575,7 @@ impl RenderContext {
             theme: theme.id.clone(),
             wallpaper: theme.wallpaper_path.as_ref().map(|p| (p.clone(), gallery::version(p.as_ref()))),
             system,
+            focus,
             photo: photo.as_ref().map(|s| s.key),
             clock,
         });
@@ -584,7 +597,7 @@ impl RenderContext {
             "clock_weather" => self.render_clock_weather(&page.settings, theme),
             "system_monitor" => self.render_system_monitor(&page.settings, theme, plan.key.as_ref().unwrap().system.as_ref().unwrap()),
             "now_playing" => self.render_now_playing(&page.settings, theme),
-            "focus_timer" => self.render_focus(&page.id, &page.settings, theme),
+            "focus_timer" => self.render_focus(plan.key.as_ref().unwrap().focus.unwrap(), &page.settings, theme),
             "countdown" => self.render_countdown(&page.settings, theme),
             "ticker" => self.render_ticker(&page.settings, theme),
             "custom_card" => self.render_custom_card(&page.settings, theme),
@@ -851,18 +864,15 @@ impl RenderContext {
     }
 
     // ------------------------------------------------------------------ 4. Focus Timer
-    fn render_focus(&self, page_id: &str, s: &Map<String, Value>, theme: &ScreenTheme) -> Canvas2x {
+    fn render_focus(&self, (seconds, paused): (u64, bool), s: &Map<String, Value>, theme: &ScreenTheme) -> Canvas2x {
         let mut c = Canvas2x::new(Arc::clone(&self.fonts));
         c.fill_theme_bg(theme);
         let focus_sec = get_f64(s, "focus_minutes", 25.0).max(1.0) * 60.0;
         let break_sec = get_f64(s, "break_minutes", 5.0).max(0.0) * 60.0;
         let task = get_str(s, "task", "专注工作");
 
-        let (elapsed, paused) = {
-            let mut map = self.focus_map.lock().unwrap();
-            let st = map.entry(page_id.to_string()).or_default();
-            (st.elapsed(), st.paused)
-        };
+        // The ring, percentage and digits share one whole-second sample.
+        let elapsed = seconds as f64;
         let cycle = (focus_sec + break_sec).max(1.0);
         let round = (elapsed / cycle).floor() as u32 + 1;
         let inside = elapsed % cycle;
@@ -1349,10 +1359,34 @@ mod tests {
         assert!(first.photo.as_ref().unwrap().image.is_ok());
         assert!(first.key.is_some() && first.key == ctx.prepare(&page, &t).key);
         assert!(first.due.saturating_duration_since(Instant::now()) > Duration::from_secs(1));
-        for program in ["ticker", "focus_timer", "countdown"] {
+        for program in ["ticker", "countdown"] {
             page.program = program.into();
             assert!(ctx.frame_key(&page, &t).is_none());
         }
+    }
+
+    #[test]
+    fn focus_ring_only_changes_at_second_boundaries() {
+        let ctx = RenderContext::new("sans".into());
+        let theme = ScreenTheme::from_id("warm", "");
+        let pg = ProfilePage { id: "timer".into(), program: "focus_timer".into(),
+            name: "timer".into(), duration: 8., enabled: true, settings: Map::new() };
+        ctx.focus_action(&pg, "pause");
+        let frame = |elapsed| {
+            ctx.focus_map.lock().unwrap().get_mut(&pg.id).unwrap().paused_elapsed = elapsed;
+            ctx.render_page(&pg, &theme).to_rgb888()
+        };
+        let a = frame(321.01);
+        assert!(a == frame(321.99));
+        assert!(a != frame(322.0));
+        ctx.focus_action(&pg, "resume");
+        let plan = ctx.prepare(&pg, &theme);
+        let at = ctx.focus_map.lock().unwrap()[&pg.id].started_at;
+        assert_eq!(plan.due, at + Duration::from_secs(323));
+        ctx.focus_action(&pg, "reset");
+        assert_eq!(ctx.frame_key(&pg, &theme).unwrap().focus, Some((0, false)));
+        ctx.focus_action(&pg, "skip");
+        assert_eq!(ctx.frame_key(&pg, &theme).unwrap().focus, Some((1500, false)));
     }
 
     #[test]

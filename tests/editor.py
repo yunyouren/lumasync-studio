@@ -105,8 +105,12 @@ def run():
         assert "小屏当前显示 · 晨间卡片" in el("#activeBroadcastLabel").inner_text()
         assert count("get_page_thumbnails") == 1
         first = '[data-key="title"]'
-        page.fill(first, "新的文案")
-        click('[data-index="1"]')
+        # Switch before the 300 ms preview debounce, even on a busy build machine.
+        el(first).evaluate("""field => {
+            field.value = '新的文案';
+            field.dispatchEvent(new Event('input', {bubbles:true}));
+            document.querySelector('[data-index="1"]').click();
+        }""")
         click('[data-index="0"]')
         assert page.input_value(first) == "新的文案"
         assert count("update_profile_live") == 0
@@ -207,6 +211,11 @@ def run():
         assert count("send_test_notify") == 1
         page.keyboard.press("Escape")
         click("#openSettingsBtn")
+        assert el("#setFollowDisplay").is_checked()
+        click("label:has(#setFollowDisplay)")
+        click("#saveSettingsBtn")
+        click("#openSettingsBtn")
+        assert not el("#setFollowDisplay").is_checked()
         assert el("#setLockAction").is_hidden() and el("#setNightStart").is_hidden()
         click("label:has(#setLockDim)")
         assert el("#setLockAction").is_visible() and el("#setLockBright").is_hidden()

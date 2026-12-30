@@ -131,6 +131,11 @@ pub fn report(app: Option<&AppHandle>, detailed: bool) -> Value {
         "time": chrono::Local::now().to_rfc3339(),
     });
     if detailed {
+        if let Some(events) = app.and_then(|a| a.try_state::<crate::power_events::Notifications>()) {
+            let (display, sleep) = events.registered();
+            out["power"] = json!({"display_registered":display, "sleep_registered":sleep,
+                "display_state":crate::power_events::display_state(), "follow_display":settings.follow_display});
+        }
         if let Some(menu) = app.and_then(|a| a.try_state::<crate::PlaybackMenu>()) {
             out["menu"] = json!({
                 "toggle": menu.toggle.text().ok(),

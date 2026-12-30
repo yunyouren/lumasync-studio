@@ -49,6 +49,7 @@ pub struct AppSettings {
     pub autostart_broadcast: bool,
     pub start_minimized: bool,
     pub minimize_to_tray: bool,
+    pub follow_display: bool,
     pub auto_dim_on_lock: bool,
     pub lock_action: String, // "blank" | "dim"
     pub lock_brightness: u8,
@@ -73,6 +74,7 @@ impl Default for AppSettings {
             autostart_broadcast: true,
             start_minimized: true,
             minimize_to_tray: true,
+            follow_display: true,
             auto_dim_on_lock: true,
             lock_action: "blank".into(),
             lock_brightness: 10,

@@ -379,6 +379,13 @@ async function showDiagnostics() {
     row("开机自启", auto, a.disabled_by_windows || a.error || (a.enabled && !a.matches_current) ? "warn" : "");
     row("系统托盘", d.tray_ready ? "图标已注册" : "图标不可用 · 使用任务栏", d.tray_ready ? "ok" : "warn");
     row("本地 API", d.api_port ? "127.0.0.1:" + d.api_port : d.api_enabled ? "启动失败" : "已关闭");
+    if (d.power) {
+      const p = d.power;
+      const display = !p.follow_display ? "联动已关闭" : !p.display_registered ? "显示通知不可用" :
+        (["显示器已关闭", "显示器已开启", "显示器已调暗"][p.display_state] || "等待显示通知");
+      row("电源联动", display + " · " + (p.sleep_registered ? "休眠监听正常" : "休眠通知不可用"),
+        !p.sleep_registered || (p.follow_display && !p.display_registered) ? "warn" : "");
+    }
     row("显卡采集", d.gpu_source || "等待采样或无可用数据");
     $("diagError").textContent = st.error || d.last_error || "暂无异常记录";
     $("diagError").classList.toggle("warn", !!(st.error || d.last_error));
@@ -788,7 +795,7 @@ async function pollStatus() {
       if (st.blanked) {
         led.classList.add("cyan");
         $("connTitle").textContent = "护屏熄屏中";
-        $("connSub").textContent = st.port || "锁屏保护";
+        $("connSub").textContent = st.port || "零亮度";
       } else if (st.connected) {
         led.classList.add("ok");
         $("connTitle").textContent = "轮播中 · 已连接";
@@ -896,6 +903,7 @@ function openSettingsModal() {
   $("setMinTray").checked = !!s.minimize_to_tray;
   $("setStartMin").checked = !!s.start_minimized;
   $("setAutoBroadcast").checked = !!s.autostart_broadcast;
+  $("setFollowDisplay").checked = s.follow_display !== false;
   $("setLockDim").checked = !!s.auto_dim_on_lock;
   $("setLockAction").value = s.lock_action || "blank";
   $("setLockBright").value = s.lock_brightness ?? 10;
@@ -1163,6 +1171,7 @@ function wireEvents() {
       minimize_to_tray: $("setMinTray").checked,
       start_minimized: $("setStartMin").checked,
       autostart_broadcast: $("setAutoBroadcast").checked,
+      follow_display: $("setFollowDisplay").checked,
       auto_dim_on_lock: $("setLockDim").checked,
       lock_action: $("setLockAction").value,
       lock_brightness: Number($("setLockBright").value) || 0,
