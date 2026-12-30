@@ -15,7 +15,6 @@ serialport = "4"
 tiny-skia = "0.11"
 ttf-parser = "0.25"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
-sysinfo = "0.33"
 chrono = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
 tiny_http = "0.12"
@@ -40,6 +39,9 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dwm",
     "Win32_Storage_FileSystem",
     "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_System_Threading",
     "Win32_Security",
     "Media_Control",

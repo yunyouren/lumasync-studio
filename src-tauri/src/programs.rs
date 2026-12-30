@@ -129,7 +129,7 @@ pub fn builtin_schemas() -> Vec<ProgramSchema> {
             category: "电脑".into(),
             version: "3.0".into(),
             author: "Lumasync Studio".into(),
-            description: "重排宽松布局的实时仪表盘：CPU/频率、NVIDIA GPU 占用/温度/显存、内存、磁盘、网速。".into(),
+            description: "CPU 占用及估算平均频率、NVIDIA 显卡、物理内存、C 盘容量和物理网卡收发速度。".into(),
             refresh_interval: 0.35,
             fields: vec![
                 field("show_gpu", "显示 GPU 占用与温度（NVIDIA）", "bool", Value::Bool(true), ""),
@@ -694,149 +694,67 @@ impl RenderContext {
         c.fill_theme_bg(theme);
         let show_gpu = get_bool(s, "show_gpu", true);
 
-
         c.draw_badge(14.0, 11.0, "SYSTEM MONITOR", theme.accent_primary, theme.badge_fg_dark);
         let ts = now.format("%H:%M:%S").to_string();
         c.draw_text_right(414.0, 24.0, &ts, 11.0, FontRole::Mono, theme.text_secondary);
 
-        // Left column: CPU (+ GPU stacked cleanly)
-        if let (true, Some(gpu)) = (show_gpu, snap.gpu.as_ref()) {
-            c.fill_rounded_rect(14.0, 36.0, 152.0, 44.0, 8.0, theme.card_fill);
-            c.stroke_rounded_rect(14.0, 36.0, 152.0, 44.0, 8.0, 0.8, theme.card_border);
-            c.draw_text(23.0, 50.0, "CPU", 9.5, FontRole::Display, theme.accent_primary);
-            c.draw_text(
-                23.0,
-                73.0,
-                &format!("{:.0}%", snap.cpu.clamp(0.0, 100.0)),
-                24.0,
-                FontRole::Display,
-                theme.text_primary,
-            );
-            if snap.cpu_freq_mhz > 0.0 {
-                c.draw_text_right(
-                    157.0,
-                    70.0,
-                    &format!("{:.1} GHz", snap.cpu_freq_mhz / 1000.0),
-                    10.5,
-                    FontRole::Mono,
-                    theme.text_muted,
-                );
-            }
-
-            c.fill_rounded_rect(14.0, 86.0, 152.0, 44.0, 8.0, theme.card_fill);
-            c.stroke_rounded_rect(14.0, 86.0, 152.0, 44.0, 8.0, 0.8, theme.card_border);
-            c.draw_text(23.0, 100.0, "GPU", 9.5, FontRole::Display, theme.accent_secondary);
-            c.draw_text(
-                23.0,
-                123.0,
-                &format!("{:.0}%", gpu.util.clamp(0.0, 100.0)),
-                24.0,
-                FontRole::Display,
-                theme.accent_ok,
-            );
-            let tc = if gpu.temp >= 75.0 {
-                theme.accent_primary
-            } else {
-                theme.accent_secondary
-            };
-            c.draw_text_right(157.0, 104.0, &format!("{:.0}°C", gpu.temp), 12.0, FontRole::Display, tc);
-            if gpu.mem_total_mb > 0.0 {
-                c.draw_text_right(
-                    157.0,
-                    121.0,
-                    &format!("{:.1}/{:.0}G", gpu.mem_used_mb / 1024.0, gpu.mem_total_mb / 1024.0),
-                    9.5,
-                    FontRole::Mono,
-                    theme.text_muted,
-                );
+        let m = &snap.metrics;
+        let percent = |value: Option<f64>| value.map_or_else(|| "--".into(), |v| format!("{v:.0}%"));
+        let frequency = m.mhz.map_or_else(|| "--".into(), |mhz| format!("~{:.2} GHz", mhz / 1000.));
+        let small = theme.text_secondary;
+        c.fill_rounded_rect(14., 36., 152., if show_gpu { 44. } else { 94. }, 8., theme.card_fill);
+        c.stroke_rounded_rect(14., 36., 152., if show_gpu { 44. } else { 94. }, 8., 0.8, theme.card_border);
+        c.draw_text(23., 50., "CPU", 9.5, FontRole::Display, theme.accent_primary);
+        if show_gpu {
+            c.draw_text(23., 73., &percent(m.cpu), 24., FontRole::Display, theme.text_primary);
+            c.draw_text_right(157., 70., &frequency, 10., FontRole::Mono, small);
+            c.fill_rounded_rect(14., 86., 152., 44., 8., theme.card_fill);
+            c.stroke_rounded_rect(14., 86., 152., 44., 8., 0.8, theme.card_border);
+            c.draw_text(23., 100., "GPU", 9.5, FontRole::Display, theme.accent_secondary);
+            let gpu = snap.gpu.as_ref();
+            c.draw_text(23., 123., &percent(gpu.map(|g| g.util as f64)), 24., FontRole::Display, theme.accent_ok);
+            if let Some(gpu) = gpu {
+                let tc = if gpu.temp >= 75. { theme.accent_primary } else { theme.accent_secondary };
+                c.draw_text_right(157., 104., &format!("{:.0}°C", gpu.temp), 12., FontRole::Display, tc);
+                if gpu.mem_total_mb > 0. {
+                    let vram = format!("{:.1}/{:.1} GiB", gpu.mem_used_mb / 1024., gpu.mem_total_mb / 1024.);
+                    c.draw_text_right(157., 121., &vram, 9., FontRole::Mono, small);
+                }
             }
         } else {
-            c.fill_rounded_rect(14.0, 36.0, 152.0, 94.0, 10.0, theme.card_fill);
-            c.stroke_rounded_rect(14.0, 36.0, 152.0, 94.0, 10.0, 0.8, theme.card_border);
-            c.draw_text(26.0, 56.0, "CPU USAGE", 10.0, FontRole::Display, theme.accent_primary);
-            c.draw_text(
-                24.0,
-                102.0,
-                &format!("{:.0}%", snap.cpu.clamp(0.0, 100.0)),
-                44.0,
-                FontRole::Display,
-                theme.text_primary,
-            );
-            if snap.cpu_freq_mhz > 0.0 {
-                c.draw_text(
-                    26.0,
-                    121.0,
-                    &format!("{:.2} GHz", snap.cpu_freq_mhz / 1000.0),
-                    10.5,
-                    FontRole::Mono,
-                    theme.text_muted,
-                );
+            c.draw_text(24., 102., &percent(m.cpu), 44., FontRole::Display, theme.text_primary);
+            c.draw_text(26., 121., &frequency, 10.5, FontRole::Mono, small);
+        }
+
+        let rx = 178.;
+        let rw = 236.;
+        for (y, label, capacity, color, precision) in [
+            (49., "内存", m.memory, theme.accent_secondary, 1),
+            (84., "C 盘", m.disk, theme.accent_ok, 0),
+        ] {
+            let pct = capacity.map(|v| v.percent);
+            c.draw_text(rx, y, label, 12., FontRole::Bold, theme.text_primary);
+            c.draw_text(rx + 36., y, &percent(pct), 12., FontRole::Display, color);
+            if let Some(v) = capacity {
+                let text = format!("{:.*}/{:.*} GiB", precision, v.used, precision, v.total);
+                c.draw_text_right(rx + rw, y, &text, 10.5, FontRole::Mono, small);
+                c.draw_progress_bar(rx, y + 7., rw, 7., (v.percent / 100.) as f32, theme.track, color);
             }
         }
 
-        // Right column: roomy Memory bar, Disk bar, Network rates
-        let rx = 178.0;
-        let rw = 236.0;
-        c.draw_text(rx, 49.0, "内存", 12.0, FontRole::Bold, theme.text_primary);
-        c.draw_text(
-            rx + 36.0,
-            49.0,
-            &format!("{:.0}%", snap.mem_pct),
-            12.0,
-            FontRole::Display,
-            theme.accent_secondary,
-        );
-        c.draw_text_right(
-            rx + rw,
-            49.0,
-            &format!("{:.1}/{:.1} GB", snap.mem_used_gb, snap.mem_total_gb),
-            10.5,
-            FontRole::Mono,
-            theme.text_muted,
-        );
-        c.draw_progress_bar(rx, 56.0, rw, 7.0, snap.mem_pct / 100.0, theme.track, theme.accent_secondary);
-
-        c.draw_text(rx, 84.0, "磁盘", 12.0, FontRole::Bold, theme.text_primary);
-        c.draw_text(
-            rx + 36.0,
-            84.0,
-            &format!("{:.0}%", snap.disk_pct),
-            12.0,
-            FontRole::Display,
-            theme.accent_ok,
-        );
-        c.draw_text_right(
-            rx + rw,
-            84.0,
-            &format!("{:.0}/{:.0} GB", snap.disk_used_gb, snap.disk_total_gb),
-            10.5,
-            FontRole::Mono,
-            theme.text_muted,
-        );
-        c.draw_progress_bar(rx, 91.0, rw, 7.0, snap.disk_pct / 100.0, theme.track, theme.accent_ok);
-
-        // Network footer pills
-        let fmt_rate = |mb: f32| {
-            if mb >= 1.0 {
-                format!("{mb:.2} MB/s")
-            } else {
-                format!("{:.1} KB/s", mb * 1024.0)
-            }
-        };
-        c.fill_rounded_rect(rx, 108.0, 114.0, 22.0, 6.0, theme.card_fill);
-        c.draw_text(rx + 8.0, 123.0, "↑", 11.0, FontRole::Bold, Rgba::rgb(248, 114, 168));
-        c.draw_text(rx + 22.0, 123.0, &fmt_rate(snap.net_up_mbs), 10.5, FontRole::Mono, theme.text_secondary);
-
-        c.fill_rounded_rect(rx + 122.0, 108.0, 114.0, 22.0, 6.0, theme.card_fill);
-        c.draw_text(rx + 130.0, 123.0, "↓", 11.0, FontRole::Bold, theme.accent_secondary);
-        c.draw_text(
-            rx + 144.0,
-            123.0,
-            &fmt_rate(snap.net_down_mbs),
-            10.5,
-            FontRole::Mono,
-            theme.text_secondary,
-        );
+        for (x, arrow, speed, color) in [
+            (rx, "↑", m.network.map(|n| n.up), Rgba::rgb(248, 114, 168)),
+            (rx + 122., "↓", m.network.map(|n| n.down), theme.accent_secondary),
+        ] {
+            let rate = match speed {
+                Some(v) if v >= 1. => format!("{v:.2} MiB/s"),
+                Some(v) => format!("{:.1} KiB/s", v * 1024.),
+                None => "--".into(),
+            };
+            c.fill_rounded_rect(x, 108., 114., 22., 6., theme.card_fill);
+            c.draw_text(x + 8., 123., arrow, 11., FontRole::Bold, color);
+            c.draw_text(x + 22., 123., &rate, 10.5, FontRole::Mono, small);
+        }
         c
     }
 
@@ -1279,6 +1197,55 @@ fn get_f64(s: &Map<String, Value>, key: &str, default: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires live Windows counters, physical network and NVIDIA GPU"]
+    fn live_monitor_frame() {
+        let ctx = RenderContext::new("sans".into());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let snap = ctx.system.snapshot(true);
+            let m = &snap.metrics;
+            if m.cpu.is_some() && m.mhz.is_some() && m.memory.is_some() && m.disk.is_some()
+                && m.network.is_some() && snap.gpu.is_some() {
+                println!("{snap:?}");
+                let frame = ctx.render_system_monitor(&Map::new(), &ScreenTheme::from_id("warm", ""),
+                    &(Local::now().naive_local(), snap));
+                if let Ok(dir) = std::env::var("STUDIO_SCREENSHOTS") {
+                    std::fs::write(std::path::Path::new(&dir).join("monitor-live.png"), frame.to_png_bytes()).unwrap();
+                }
+                break;
+            }
+            assert!(Instant::now() < deadline, "incomplete sample: {snap:?}");
+            std::thread::sleep(Duration::from_millis(350));
+        }
+    }
+
+    #[test]
+    fn monitor_missing_and_full_load_frames() {
+        use crate::telemetry::{SystemSnapshot, GpuSnapshot};
+        use crate::system_metrics::{Metrics, Capacity, Rates};
+        let ctx = RenderContext::new("sans".into());
+        let now = Local::now().naive_local();
+        let theme = ScreenTheme::from_id("warm", "");
+        let render = |snap| ctx.render_system_monitor(&Map::new(), &theme, &(now, snap));
+        let empty = render(SystemSnapshot::default());
+        let full = render(SystemSnapshot {
+            metrics: Metrics {
+                cpu: Some(100.), mhz: Some(5180.),
+                memory: Some(Capacity { used: 13.2, total: 15.2, percent: 87. }),
+                disk: Some(Capacity { used: 797., total: 954., percent: 84. }),
+                network: Some(Rates { up: 0.1, down: 10. }),
+            },
+            gpu: Some(GpuSnapshot { util: 100., temp: 72., mem_used_mb: 12800., mem_total_mb: 16311., ..Default::default() }),
+        });
+        assert!(empty.pixmap.data() != full.pixmap.data());
+        if let Ok(dir) = std::env::var("STUDIO_SCREENSHOTS") {
+            let dir = std::path::Path::new(&dir);
+            std::fs::write(dir.join("monitor-empty.png"), empty.to_png_bytes()).unwrap();
+            std::fs::write(dir.join("monitor-full.png"), full.to_png_bytes()).unwrap();
+        }
+    }
 
     #[test]
     #[ignore = "requires an active Windows media session"]

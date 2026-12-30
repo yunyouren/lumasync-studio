@@ -20,6 +20,8 @@ Windows 桌面小屏控制器。Rust 负责渲染、串口和后台轮播，Taur
 - 时钟按下一秒或下一分钟刷新。天气请求进行中会额外检查返回结果。静态相册每两秒核对文件版本，未变化时复用原图。GIF 使用原始帧间隔，零时长按 10 毫秒处理。硬件传输较慢时按时间轴跳过已过期的帧。
 - 单文件和单张解码内容各限 64 MiB，单边不超过 8192 像素，GIF 最多 512 帧。超出限制时显示错误卡。解码缓存最多保留 16 项，总计 96 MiB，解码过程有额外临时缓冲。相册最多缓存 8 个来源，每个目录最多读取 4096 张图片。
 - 音乐页读取 Windows 媒体会话。播放器未提供有效时间轴时只显示曲目信息和封面。未匹配到同步歌词或尚未到第一句时，歌词行自动隐藏。预览下方的“小屏当前显示”指实际轮播页。
+- 系统监控按相邻采样间的非空闲处理器时间计算 CPU 占用。频率前的 `~` 表示估算值，使用每个有有效数据的逻辑处理器的标称频率乘以 Windows 性能比例后取平均。任务管理器的采样窗口和统计口径可能不同。
+- 内存用量为 Windows 可用物理总量减去当前可用量，C 盘显示空间占用。容量以 GiB 计。网速汇总已连接物理网卡的收发字节增量，含局域网流量，排除代理隧道和虚拟网卡。首次采样、休眠恢复或计数器不可用时，对应数值显示 `--`。
 - 系统监控优先使用系统目录中的 NVIDIA NVML，缺失或不可用时回退到 `nvidia-smi`。监控和媒体页按需采集，字体归属和字宽按内容复用。选中页的缩略图直接使用编辑预览帧。列表中其余可见的内置动态页约每 3 秒刷新一次，窗口隐藏后暂停刷新。
 - `studio_startup.log` 和上一份 `.log.1` 各限 512 KiB。天气文件最多 32 个，合计不超过 2 MiB。程序不会因这项清理删除方案、用户图片、插件或浏览器数据。
 
@@ -65,7 +67,7 @@ $exe = Join-Path $env:LOCALAPPDATA 'Programs\LumasyncStudio\LumasyncStudio.exe'
 
 - `.\build_release.ps1 -Rollback` 使用安装目录中 `cache\LumasyncStudio.previous.exe` 回退一版，同时重建便携包。保留当前配置，不回退用户数据。两次版本间的切换可逆。
 - `-SkipInstall` 仅更新便携版，`-SkipZip` 跳过 ZIP。日常发布建议使用默认参数。
-- `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline` 执行 Rust 测试。具备 NVIDIA 驱动的机器可追加 `compare_local_gpu_readers -- --ignored` 比对 NVML 和兼容方案。播放媒体时可追加 `live_media_card -- --ignored --nocapture` 检查时间轴是否可用和封面尺寸。
+- `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline` 执行 Rust 测试。连接物理网卡后可追加 `live_system_readings -- --ignored --nocapture`，每秒输出一组读数，共六组。具备 NVIDIA 驱动的机器可追加 `compare_local_gpu_readers -- --ignored` 比对 NVML 和兼容方案。播放媒体时可追加 `live_media_card -- --ignored --nocapture` 检查时间轴是否可用和封面尺寸。
 - `.\tests\release.ps1` 在隔离目录模拟更新和失败回退。关闭主程序后，加上 `-TestRuntime` 可用独立配置验证关闭 HTTP 后的诊断和串口断线状态。如果本机还保留另一份 3.1 或更新的构建，会额外演练真实进程启动检查失败后的回退。
 - `python tests/editor.py` 使用 Playwright 和本机 Edge 验证编辑器，测试时通过模拟接口隔离个人数据和串口。
 

@@ -13,6 +13,7 @@ mod power_guard;
 mod programs;
 mod protocol;
 mod settings;
+mod system_metrics;
 mod telemetry;
 mod theme;
 

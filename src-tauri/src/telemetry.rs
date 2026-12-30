@@ -9,12 +9,12 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
+use crate::system_metrics::{Metrics, Sampler};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // ---------------------------------------------------------------------------
-// System telemetry (sysinfo + optional NVML with a compatibility fallback)
+// System telemetry (Windows counters + optional NVML with a compatibility fallback)
 // ---------------------------------------------------------------------------
 
 #[allow(dead_code)]
@@ -30,22 +30,13 @@ pub struct GpuSnapshot {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SystemSnapshot {
-    pub cpu: f32,
-    pub cpu_freq_mhz: f32,
-    pub mem_pct: f32,
-    pub mem_used_gb: f32,
-    pub mem_total_gb: f32,
-    pub disk_pct: f32,
-    pub disk_used_gb: f32,
-    pub disk_total_gb: f32,
-    pub net_up_mbs: f32,
-    pub net_down_mbs: f32,
+    pub metrics: Metrics,
     pub gpu: Option<GpuSnapshot>,
 }
 
 pub struct SystemTelemetry {
     demand: std::sync::mpsc::SyncSender<bool>,
-    data: Arc<Mutex<SystemSnapshot>>,
+    data: Arc<Mutex<Option<(Instant, SystemSnapshot)>>>,
 }
 
 fn poll_nvidia_smi() -> Option<GpuSnapshot> {
@@ -82,22 +73,14 @@ fn poll_nvidia_smi() -> Option<GpuSnapshot> {
 
 impl SystemTelemetry {
     pub fn start() -> Arc<Self> {
-        let data = Arc::new(Mutex::new(SystemSnapshot::default()));
+        let data = Arc::new(Mutex::new(None));
         let data_bg = Arc::clone(&data);
         // Coalesce preview and broadcast requests. Sleep indefinitely between active pages.
         let (demand, requests) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("lumasync-sys".into())
             .spawn(move || {
-                let mut sys = System::new_with_specifics(
-                    RefreshKind::nothing()
-                        .with_cpu(CpuRefreshKind::nothing().with_cpu_usage().with_frequency())
-                        .with_memory(MemoryRefreshKind::nothing().with_ram()),
-                );
-                let mut networks = Networks::new_with_refreshed_list();
-                let mut disks = Disks::new_with_refreshed_list();
-                let mut last_net_at = Instant::now();
-                let mut last_disk_at = Instant::now() - Duration::from_secs(10);
+                let mut sampler = None;
                 let mut last_gpu_at = Instant::now() - Duration::from_secs(10);
                 let mut gpu_cache: Option<GpuSnapshot> = None;
                 let mut gpu_failures = 0u32;
@@ -118,58 +101,13 @@ impl SystemTelemetry {
                         let Ok(want) = requests.recv() else { break };
                         want
                     };
-                    if !gpu_requested { driver = None; }
-                    sys.refresh_cpu_usage();
-                    sys.refresh_cpu_frequency();
-                    sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
-                    if last_disk_at.elapsed() >= Duration::from_secs(5) {
-                        last_disk_at = Instant::now();
-                        disks.refresh(false);
+                    if !gpu_requested {
+                        driver = None;
+                        if last_gpu_at.elapsed() >= Duration::from_secs(5) { gpu_cache = None; }
                     }
-
-                    let cpu = sys.global_cpu_usage();
-                    let freq = sys
-                        .cpus()
-                        .first()
-                        .map(|c| c.frequency() as f32)
-                        .unwrap_or(0.0);
-                    let mem_total = sys.total_memory() as f32;
-                    let mem_used = sys.used_memory() as f32;
-                    let mem_pct = if mem_total > 0.0 {
-                        (mem_used / mem_total) * 100.0
-                    } else {
-                        0.0
-                    };
-
-                    let mut disk_used = 0f32;
-                    let mut disk_total = 0f32;
-                    for d in disks.list() {
-                        let mount = d.mount_point().to_string_lossy().to_ascii_uppercase();
-                        if mount.starts_with("C:") || disk_total == 0.0 {
-                            let total = d.total_space() as f32;
-                            let avail = d.available_space() as f32;
-                            disk_total = total;
-                            disk_used = (total - avail).max(0.0);
-                            if mount.starts_with("C:") {
-                                break;
-                            }
-                        }
-                    }
-                    let disk_pct = if disk_total > 0.0 {
-                        (disk_used / disk_total) * 100.0
-                    } else {
-                        0.0
-                    };
-
-                    let elapsed = last_net_at.elapsed().as_secs_f32().max(0.05);
-                    networks.refresh(false);
-                    let (mut rx, mut tx) = (0u64, 0u64);
-                    for (_name, net) in &networks {
-                        rx += net.received();
-                        tx += net.transmitted();
-                    }
-                    last_net_at = Instant::now();
-
+                    let sampler = sampler.get_or_insert_with(Sampler::new);
+                    let sampled = Instant::now();
+                    let metrics = sampler.sample();
                     let interval = if gpu_failures >= 3 { 60 } else { 2 };
                     if gpu_requested && last_gpu_at.elapsed() >= Duration::from_secs(interval) {
                         last_gpu_at = Instant::now();
@@ -186,17 +124,7 @@ impl SystemTelemetry {
                     }
 
                     if let Ok(mut snap) = data_bg.lock() {
-                        snap.cpu = cpu;
-                        snap.cpu_freq_mhz = freq;
-                        snap.mem_pct = mem_pct;
-                        snap.mem_used_gb = mem_used / 1_073_741_824.0;
-                        snap.mem_total_gb = mem_total / 1_073_741_824.0;
-                        snap.disk_pct = disk_pct;
-                        snap.disk_used_gb = disk_used / 1_073_741_824.0;
-                        snap.disk_total_gb = disk_total / 1_073_741_824.0;
-                        snap.net_down_mbs = (rx as f32 / elapsed) / 1_048_576.0;
-                        snap.net_up_mbs = (tx as f32 / elapsed) / 1_048_576.0;
-                        snap.gpu = gpu_cache.clone();
+                        *snap = Some((sampled, SystemSnapshot { metrics, gpu: gpu_cache.clone() }));
                     }
                     std::thread::sleep(Duration::from_millis(600));
                 }
@@ -210,12 +138,15 @@ impl SystemTelemetry {
     }
 
     pub fn gpu_source(&self) -> Option<&'static str> {
-        self.data.lock().ok()?.gpu.as_ref().map(|g| g.source)
+        self.data.lock().ok()?.as_ref()?.1.gpu.as_ref().map(|g| g.source)
     }
 
     pub fn snapshot(&self, gpu: bool) -> SystemSnapshot {
         self.request_sample(gpu);
-        self.data.lock().map(|g| g.clone()).unwrap_or_default()
+        self.data.lock().ok().and_then(|g| {
+            g.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(5))
+                .map(|(_, snap)| snap.clone())
+        }).unwrap_or_default()
     }
 }
 
