@@ -224,14 +224,14 @@
       <div class="modal-head">
         <div>
           <h3>偏好设置</h3>
-          <p>真低内存托盘常驻、锁屏/夜间护屏与本机 HTTP 推送 API</p>
+          <p>最小化保留编辑内容。关闭到托盘前，请先保存修改。</p>
         </div>
         <button data-close="settingsModal" class="btn btn-ghost btn-icon">✕</button>
       </div>
       <div class="settings-body">
         <div class="settings-section">
           <h4>启动与系统托盘</h4>
-          <label class="switch-row"><input id="setMinTray" type="checkbox" /><span class="pill-switch"></span><span>关闭窗口时销毁界面只留纯 Rust 托盘（极低内存）</span></label>
+          <label class="switch-row"><input id="setMinTray" type="checkbox" /><span class="pill-switch"></span><span>关闭窗口后继续轮播，双击程序可重新打开</span></label>
           <label class="switch-row"><input id="setStartMin" type="checkbox" /><span class="pill-switch"></span><span>开机自启时静默隐藏到托盘 (--minimized)</span></label>
           <label class="switch-row"><input id="setAutoBroadcast" type="checkbox" /><span class="pill-switch"></span><span>开机自启时自动开始轮播 (--autostart-broadcast)</span></label>
         </div>
@@ -274,6 +274,8 @@
         </div>
       </div>
       <div class="modal-foot">
+        <button id="quitStudioBtn" class="btn btn-ghost">退出程序</button>
+        <div class="spacer"></div>
         <button data-close="settingsModal" class="btn btn-ghost">取消</button>
         <button id="saveSettingsBtn" class="btn btn-cyan">保存并生效</button>
       </div>

@@ -25,6 +25,8 @@ sha1_smol = "1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
+webview2-com = "0.39"
+windows-core = "0.62"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_System_Com",

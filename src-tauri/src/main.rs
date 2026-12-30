@@ -40,6 +40,7 @@ struct PreviewCache {
 }
 
 struct AppState {
+    editor_asleep: AtomicBool,
     preview: Mutex<PreviewCache>,
     settings: Arc<Mutex<AppSettings>>,
     profile: Arc<Mutex<Profile>>,
@@ -313,6 +314,115 @@ fn show_error_dialog(title: &str, message: &str) {
 
 #[cfg(not(windows))]
 fn show_error_dialog(_title: &str, _message: &str) {}
+
+#[cfg(test)]
+const SHOW_EVENT: windows::core::PCWSTR = windows::core::w!("Local\\LumasyncStudio.ShowWindow.Test");
+#[cfg(not(test))]
+const SHOW_EVENT: windows::core::PCWSTR = windows::core::w!("Local\\LumasyncStudio.ShowWindow");
+
+// Open only an existing listener. Older releases hold the mutex without an event.
+fn wake_running_instance() -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    for _ in 0..10 {
+        if let Ok(event) = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, SHOW_EVENT) } {
+            unsafe {
+                let sent = SetEvent(event).is_ok();
+                let _ = CloseHandle(event);
+                return sent;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
+// Auto-reset queues launches while Tauri is starting.
+fn wake_event() -> windows::core::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::FromRawHandle;
+    use windows::Win32::System::Threading::CreateEventW;
+    unsafe {
+        let event = CreateEventW(None, false, false, SHOW_EVENT)?;
+        Ok(std::os::windows::io::OwnedHandle::from_raw_handle(event.0))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn second_launch_signals_once_without_polling() {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    let event = wake_event().unwrap();
+    let handle = HANDLE(event.as_raw_handle());
+    assert!(wake_running_instance());
+    assert_eq!(unsafe { WaitForSingleObject(handle, 100) }, WAIT_OBJECT_0);
+    assert_eq!(unsafe { WaitForSingleObject(handle, 0) }, WAIT_TIMEOUT);
+}
+
+fn listen_for_launch(app: AppHandle, event: std::os::windows::io::OwnedHandle) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+    std::thread::spawn(move || {
+        let handle = HANDLE(event.as_raw_handle());
+        while unsafe { WaitForSingleObject(handle, INFINITE) } == WAIT_OBJECT_0 {
+            let ui = app.clone();
+            if app.run_on_main_thread(move || {
+                if !ui.state::<AppState>().quit_requested.load(Ordering::SeqCst) {
+                    let _ = show_or_create_main_window(&ui);
+                }
+            }).is_err() { break; }
+        }
+    });
+}
+
+fn set_editor_sleep(win: &tauri::WebviewWindow, asleep: bool) {
+    use webview2_com::{Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler};
+    use windows_core::Interface;
+    // Keep the native taskbar button and unsaved DOM. Only the editor sleeps.
+    let result = win.with_webview(move |view| unsafe {
+        let controller = view.controller();
+        let core = controller.CoreWebView2().and_then(|v| v.cast::<ICoreWebView2_3>());
+        if asleep {
+            if controller.SetIsVisible(false).is_ok() {
+                if let Ok(core) = core {
+                    let done = TrySuspendCompletedHandler::create(Box::new(|result, suspended| {
+                        if result.is_err() || !suspended {
+                            log_startup_error("编辑器未能挂起，已隐藏预览");
+                        }
+                        Ok(())
+                    }));
+                    if let Err(e) = core.TrySuspend(&done) {
+                        log_startup_error(&format!("挂起 WebView2 失败：{e}"));
+                    }
+                }
+            }
+        } else {
+            if let Ok(core) = core { let _ = core.Resume(); }
+            let _ = controller.SetIsVisible(true);
+        }
+    });
+    if let Err(e) = result { log_startup_error(&format!("切换编辑器状态失败：{e}")); }
+}
+
+fn tray_ready(app: &AppHandle) -> bool {
+    // NIM_MODIFY fails if Explorer no longer has the notification icon.
+    app.tray_by_id("studio").is_some_and(|tray| {
+        let _ = tray.set_visible(true);
+        tray.set_tooltip(Some("Lumasync Studio · 单击打开主窗口")).is_ok()
+    })
+}
+
+#[tauri::command]
+fn quit_studio(app: AppHandle) {
+    let st = app.state::<AppState>();
+    if st.quit_requested.swap(true, Ordering::SeqCst) { return; }
+    st.stop_broadcast_inner();
+    let api = st.api_server.lock().unwrap().take();
+    if let Some(srv) = api { srv.stop(); }
+    app.exit(0);
+}
 
 fn show_or_create_main_window(app: &AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
@@ -814,13 +924,14 @@ fn main() {
         Some(handle) => handle,
         None => {
             if start_minimized || args.iter().any(|a| a == "--autostart-broadcast") { return; }
-            #[cfg(windows)]
-            show_error_dialog("Lumasync Studio 已运行", "程序已在系统托盘中运行，请从托盘菜单选择「显示主窗口」。");
+            if wake_running_instance() { return; }
+            show_error_dialog("Lumasync Studio 已运行", "正在运行的版本未响应。请退出旧版，再打开新版。");
             #[cfg(not(windows))]
             eprintln!("Lumasync Studio 已在运行");
             return;
         }
     };
+    let wake = wake_event();
     let autostart_broadcast = args.iter().any(|a| a == "--autostart-broadcast");
     log_startup_error(&format!("启动：托盘={start_minimized} 自动轮播={autostart_broadcast}"));
     let profile_arg = args
@@ -842,6 +953,7 @@ fn main() {
     }));
 
     let app_state = AppState {
+        editor_asleep: AtomicBool::new(false),
         preview: Mutex::default(),
         settings: Arc::new(Mutex::new(loaded_settings)),
         profile: Arc::new(Mutex::new(initial_profile)),
@@ -860,6 +972,7 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
+            quit_studio,
             get_bootstrap,
             get_preview_frame,
             get_page_thumbnails,
@@ -888,6 +1001,10 @@ fn main() {
             pick_folder
         ])
         .setup(move |app| {
+            match wake {
+                Ok(event) => listen_for_launch(app.handle().clone(), event),
+                Err(e) => log_startup_error(&format!("初始化窗口唤醒事件失败：{e}")),
+            }
             // System tray with dynamic actions
             let show_i = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
             let toggle_i = MenuItem::with_id(app, "toggle", "开始 / 停止轮播", true, None::<&str>)?;
@@ -906,7 +1023,7 @@ fn main() {
                 &[&show_i, &sep1, &toggle_i, &next_i, &lock_i, &sep2, &b100, &b60, &b25, &b0, &sep3, &quit_i],
             )?;
 
-            let tray_res = TrayIconBuilder::new()
+            let tray_res = TrayIconBuilder::with_id("studio")
                 .icon(load_tray_icon())
                 .tooltip("Lumasync Studio")
                 .menu(&menu)
@@ -963,15 +1080,7 @@ fn main() {
                                 h.send(BroadcastCmd::SetBrightness(v));
                             }
                         }
-                        "quit" => {
-                            st.quit_requested.store(true, Ordering::SeqCst);
-                            st.stop_broadcast_inner();
-                            let api = st.api_server.lock().unwrap().take();
-                            if let Some(srv) = api {
-                                srv.stop();
-                            }
-                            app.exit(0);
-                        }
+                        "quit" => quit_studio(app.clone()),
                         _ => {}
                     }
                 })
@@ -981,19 +1090,37 @@ fn main() {
                 log_startup_error(&format!("系统托盘初始化失败：{e}"));
             }
 
-            if !start_minimized || tray_res.is_err() {
+            let ready = tray_ready(app.handle());
+            if !ready { log_startup_error("系统托盘不可用，保留主窗口入口"); }
+            if !start_minimized || !ready {
                 let _ = show_or_create_main_window(app.handle());
             }
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::Resized(size) = event {
+                let asleep = size.width == 0 || size.height == 0 || window.is_minimized().unwrap_or(false);
+                let state = window.state::<AppState>();
+                if state.editor_asleep.swap(asleep, Ordering::SeqCst) != asleep {
+                    if let Some(win) = window.app_handle().get_webview_window("main") {
+                        set_editor_sleep(&win, asleep);
+                    }
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let st = window.app_handle().state::<AppState>();
                 let min_to_tray = st.current_settings().minimize_to_tray;
                 if min_to_tray && !st.quit_requested.load(Ordering::SeqCst) {
                     // Destroy WebView2 completely so background footprint drops to ~10-15 MB pure Rust!
                     api.prevent_close();
-                    let _ = window.destroy();
+                    if tray_ready(window.app_handle()) {
+                        st.editor_asleep.store(false, Ordering::SeqCst);
+                        let _ = window.destroy();
+                        *st.preview.lock().unwrap() = PreviewCache::default();
+                    } else {
+                        log_startup_error("托盘图标不可用，已改为最小化到任务栏");
+                        let _ = window.minimize();
+                    }
                 } else {
                     st.quit_requested.store(true, Ordering::SeqCst);
                 }

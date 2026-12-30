@@ -604,6 +604,10 @@ async function handleAutostartToggle() {
 }
 
 function wireEvents() {
+  $("quitStudioBtn").onclick = async () => {
+    if (!window.confirm("退出将停止小屏轮播，未保存的修改会丢失。确定退出？")) return;
+    await invoke("quit_studio");
+  };
   document.querySelectorAll("[data-close]").forEach((btn) => {
     btn.onclick = () => $(btn.dataset.close).classList.add("hidden");
   });
