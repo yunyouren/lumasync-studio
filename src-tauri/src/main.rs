@@ -41,6 +41,7 @@ struct PreviewCache {
 }
 
 struct AppState {
+    playback_changed: Arc<dyn Fn(bool, bool) + Send + Sync>,
     editor_asleep: AtomicBool,
     preview: Mutex<PreviewCache>,
     settings: Arc<Mutex<AppSettings>>,
@@ -87,6 +88,7 @@ impl AppState {
             Arc::clone(&self.ctx),
             port,
             Arc::clone(&self.broadcast_status),
+            Arc::clone(&self.playback_changed),
         );
         *guard = Some(handle);
     }
@@ -112,6 +114,7 @@ impl AppState {
         let settings_ref = Arc::clone(&self.settings);
         let profile_ref = Arc::clone(&self.profile);
         let ctx_ref = Arc::clone(&self.ctx);
+        let changed = self.playback_changed.clone();
         let on_cmd = move |cmd: ApiCommand| match cmd {
             ApiCommand::Notify {
                 title,
@@ -183,6 +186,7 @@ impl AppState {
                             Arc::clone(&ctx_ref),
                             port,
                             Arc::clone(&bstatus),
+                            changed.clone(),
                         ));
                     }
                 }
@@ -210,6 +214,7 @@ impl AppState {
                             Arc::clone(&ctx_ref),
                             port,
                             Arc::clone(&bstatus),
+                            changed.clone(),
                         ));
                     }
                 }
@@ -889,7 +894,8 @@ fn main() {
     }));
 
     let app_state = AppState {
-        editor_asleep: AtomicBool::new(false),
+        playback_changed: Arc::new(|_, _| {}),
+                editor_asleep: AtomicBool::new(false),
         preview: Mutex::default(),
         settings: Arc::new(Mutex::new(loaded_settings)),
         profile: Arc::new(Mutex::new(initial_profile)),

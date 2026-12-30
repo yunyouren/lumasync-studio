@@ -21,7 +21,10 @@ pub enum BroadcastCmd {
     PrevPage,
     SelectPage(usize),
     SetLock(bool),
-    ProgramAction { page_id: String, action: String },
+    ProgramAction {
+        page_id: String,
+        action: String,
+    },
     Notify {
         title: String,
         body: String,
@@ -82,431 +85,493 @@ impl BroadcastHandle {
     }
 }
 
+type StateChanged = Arc<dyn Fn(bool, bool) + Send + Sync>;
+
+struct Toast {
+    until: Instant,
+    content: ToastContent,
+    rendered: bool,
+}
+
+enum ToastContent {
+    Image(RgbaImage),
+    Text(String, String, String, String),
+}
+
+impl Toast {
+    fn new(content: ToastContent, duration: f64) -> Self {
+        Self {
+            until: Instant::now() + Duration::from_secs_f64(duration.max(1.).min(120.)),
+            content,
+            rendered: false,
+        }
+    }
+
+    fn render(&self, ctx: &RenderContext, theme: &ScreenTheme) -> Canvas2x {
+        match &self.content {
+            ToastContent::Image(img) => {
+                let mut c = Canvas2x::new(Arc::clone(&ctx.fonts));
+                c.fill_theme_bg(theme);
+                c.blit_rgba_cover(img, 0., 0., 428., 140., 0.);
+                c
+            }
+            ToastContent::Text(t, b, bd, ac) => {
+                render_notification_card(Arc::clone(&ctx.fonts), theme, t, b, bd, ac)
+            }
+        }
+    }
+}
+
+// Desired state survives a failed handshake, a failed write and the entire retry delay.
+// A disconnected screen has no queue of old frames to replay on reconnect.
+struct Playback {
+    settings: AppSettings,
+    profile: Profile,
+    idx: usize,
+    locked: bool,
+    started: Instant,
+    toast: Option<Toast>,
+}
+
+impl Playback {
+    fn new(mut profile: Profile, settings: AppSettings) -> Self {
+        profile.brightness = profile.brightness.min(100);
+        Self {
+            profile,
+            settings,
+            idx: 0,
+            locked: false,
+            started: Instant::now(),
+            toast: None,
+        }
+    }
+
+    fn pages(&self) -> impl Iterator<Item = &crate::settings::ProfilePage> {
+        self.profile.pages.iter().filter(|p| p.enabled)
+    }
+
+    fn select(&mut self, index: usize) {
+        self.idx = index.min(self.pages().count().saturating_sub(1));
+        self.started = Instant::now();
+        self.toast = None;
+    }
+
+    fn apply(&mut self, cmd: BroadcastCmd, ctx: &RenderContext) -> bool {
+        match cmd {
+            BroadcastCmd::Stop => return false,
+            BroadcastCmd::SetBrightness(v) => self.profile.brightness = v.min(100),
+            BroadcastCmd::UpdateProfile(mut p) => {
+                let old = self.pages().nth(self.idx).map(|pg| pg.id.clone());
+                p.brightness = p.brightness.min(100);
+                self.profile = p;
+                let new_index = self.pages().position(|pg| Some(&pg.id) == old.as_ref());
+                match new_index {
+                    Some(i) => self.idx = i,
+                    None => self.select(self.idx),
+                }
+            }
+            BroadcastCmd::UpdateSettings(s) => {
+                ctx.set_clock_font(&s.clock_font);
+                self.settings = s;
+            }
+            BroadcastCmd::NextPage | BroadcastCmd::PrevPage => {
+                let count = self.pages().count();
+                if count > 0 {
+                    let step = if matches!(cmd, BroadcastCmd::NextPage) {
+                        1
+                    } else {
+                        count - 1
+                    };
+                    self.select((self.idx + step) % count);
+                }
+            }
+            BroadcastCmd::SelectPage(i) => self.select(i),
+            BroadcastCmd::SetLock(value) => {
+                self.locked = value;
+                self.started = Instant::now();
+            }
+            BroadcastCmd::ProgramAction { page_id, action } => {
+                if let Some(pg) = self.profile.pages.iter().find(|p| p.id == page_id) {
+                    ctx.focus_action(pg, &action);
+                }
+            }
+            BroadcastCmd::Notify {
+                title,
+                body,
+                badge,
+                accent,
+                duration_sec,
+            } => {
+                self.toast = Some(Toast::new(
+                    ToastContent::Text(title, body, badge, accent),
+                    duration_sec,
+                ));
+            }
+            BroadcastCmd::PushImage {
+                image,
+                duration_sec,
+            } => {
+                self.toast = Some(Toast::new(ToastContent::Image(image), duration_sec));
+            }
+        }
+        true
+    }
+
+    fn publish(&self, s: &mut BroadcastStatus) {
+        s.brightness = self.profile.brightness;
+        s.locked = self.locked;
+        s.active_index = self.idx;
+        let pg = self.pages().nth(self.idx);
+        s.active_page_id = pg.map(|p| p.id.clone()).unwrap_or_default();
+        s.active_page_name = pg.map(|p| p.name.clone()).unwrap_or_default();
+    }
+}
+
 pub fn spawn_broadcaster(
     initial_profile: Profile,
-    initial_settings: AppSettings,
+    mut initial_settings: AppSettings,
     ctx: Arc<RenderContext>,
     explicit_port: Option<String>,
     shared_status: Arc<Mutex<BroadcastStatus>>,
+    changed: StateChanged,
 ) -> BroadcastHandle {
-    let (tx, rx): (Sender<BroadcastCmd>, Receiver<BroadcastCmd>) = mpsc::channel();
-    let st_bg = Arc::clone(&shared_status);
-
+    if let Some(p) = explicit_port {
+        initial_settings.port = p;
+    }
+    let (tx, rx) = mpsc::channel();
+    let status = Arc::clone(&shared_status);
     let join = std::thread::Builder::new()
         .name("lumasync-broadcast".into())
         .spawn(move || {
-            let mut profile = initial_profile;
-            let mut settings = initial_settings;
-            let mut base_brightness = profile.brightness.min(100);
-            let mut locked = false;
-            let mut idx = 0usize;
-            let mut backoff = 1.0f64;
-            let mut stop = false;
-            let mut toast_until: Option<(Instant, Option<RgbaImage>, Option<(String, String, String, String)>, bool)> = None;
-
-            let update_st = |f: &dyn Fn(&mut BroadcastStatus)| {
-                if let Ok(mut g) = st_bg.lock() {
-                    f(&mut g);
-                }
-            };
-            update_st(&|s| {
-                s.running = true;
-                s.connected = false;
-                s.reconnecting = false;
-                s.brightness = base_brightness;
-                s.message = "正在连接小屏…".into();
-                s.error = None;
-                s.renders = 0;
-                s.updates = 0;
-                s.chunks = 0;
-            });
-
-            while !stop {
-                let port_opt = explicit_port
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty() && *s != "自动")
-                    .or_else(|| {
-                        let p = settings.port.trim();
-                        if p.is_empty() || p == "自动" { None } else { Some(p) }
-                    });
-
-                match LumasyncScreen::open(port_opt).and_then(|mut scr| {
-                    let fw = scr.handshake()?;
-                    Ok((scr, fw))
-                }) {
-                    Ok((mut screen, firmware)) => {
-                        crate::log_startup_error(&format!("小屏已连接：{}", screen.port_name));
-                        backoff = 1.0;
-                        let theme_now = ScreenTheme::from_id(&settings.theme, &settings.wallpaper_path);
-                        let (mut blanked, eff) = compute_screen_policy(
-                            base_brightness,
-                            &settings,
-                            &Local::now(),
-                            None,
-                            None,
-                        );
-                        let mut applied_bright = eff;
-                        if blanked {
-                            let _ = screen.clear();
-                            applied_bright = 0;
-                        } else {
-                            let _ = screen.set_brightness(eff);
-                            let _ = screen.clear();
-                        }
-                        update_st(&|s| {
-                            s.connected = true;
-                            s.reconnecting = false;
-                            s.blanked = blanked;
-                            s.port = screen.port_name.clone();
-                            s.firmware = firmware.clone();
-                            s.brightness = base_brightness;
-                            s.effective_brightness = applied_bright;
-                            s.message = format!("已连接 {firmware} · {}", screen.port_name);
-                            s.error = None;
-                        });
-
-                        let mut page_started = Instant::now();
-                        let mut next_due = Instant::now();
-                        let mut last_policy_check = Instant::now();
-                        let mut current_theme = theme_now;
-
-                        let mut last_frame = None;
-                        let mut wake = Instant::now();
-                        while !stop {
-                            // Commands interrupt the wait immediately, even on static pages.
-                            let pending = match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
-                                Ok(cmd) => Some(cmd),
-                                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                            };
-                            for cmd in pending.into_iter().chain(rx.try_iter()) {
-                                last_frame = None;
-                                match cmd {
-                                    BroadcastCmd::Stop => {
-                                        stop = true;
-                                        break;
-                                    }
-                                    BroadcastCmd::SetBrightness(v) => {
-                                        base_brightness = v.min(100);
-                                        profile.brightness = base_brightness;
-                                        last_policy_check = Instant::now() - Duration::from_secs(5);
-                                        if !blanked {
-                                            if screen.set_brightness(base_brightness).is_err() {
-                                                break;
-                                            }
-                                            applied_bright = base_brightness;
-                                        }
-                                        update_st(&|s| {
-                                            s.brightness = base_brightness;
-                                            s.effective_brightness = applied_bright;
-                                            s.message = format!("亮度已更新：{base_brightness}%");
-                                        });
-                                    }
-                                    BroadcastCmd::UpdateProfile(p) => {
-                                        let enabled_old = profile
-                                            .pages
-                                            .iter()
-                                            .filter(|pg| pg.enabled)
-                                            .nth(idx)
-                                            .map(|pg| pg.id.clone());
-                                        profile = p;
-                                        base_brightness = profile.brightness.min(100);
-                                        let enabled: Vec<_> =
-                                            profile.pages.iter().filter(|pg| pg.enabled).collect();
-                                        if let Some(old_id) = enabled_old {
-                                            if let Some(pos) = enabled.iter().position(|pg| pg.id == old_id) {
-                                                idx = pos;
-                                            } else if !enabled.is_empty() {
-                                                idx = idx.min(enabled.len() - 1);
-                                            }
-                                        }
-                                        screen.invalidate_cache();
-                                        next_due = Instant::now();
-                                    }
-                                    BroadcastCmd::UpdateSettings(new_s) => {
-                                        settings = new_s;
-                                        ctx.set_clock_font(&settings.clock_font);
-                                        current_theme = ScreenTheme::from_id(
-                                            &settings.theme,
-                                            &settings.wallpaper_path,
-                                        );
-                                        screen.invalidate_cache();
-                                        last_policy_check = Instant::now() - Duration::from_secs(5);
-                                        next_due = Instant::now();
-                                    }
-                                    BroadcastCmd::NextPage => {
-                                        let count = profile.pages.iter().filter(|p| p.enabled).count();
-                                        if count > 0 {
-                                            idx = (idx + 1) % count;
-                                            page_started = Instant::now();
-                                            next_due = Instant::now();
-                                            toast_until = None;
-                                        }
-                                    }
-                                    BroadcastCmd::PrevPage => {
-                                        let count = profile.pages.iter().filter(|p| p.enabled).count();
-                                        if count > 0 {
-                                            idx = if idx == 0 { count - 1 } else { idx - 1 };
-                                            page_started = Instant::now();
-                                            next_due = Instant::now();
-                                            toast_until = None;
-                                        }
-                                    }
-                                    BroadcastCmd::SelectPage(i) => {
-                                        let count = profile.pages.iter().filter(|p| p.enabled).count();
-                                        if count > 0 {
-                                            idx = i.min(count - 1);
-                                            page_started = Instant::now();
-                                            next_due = Instant::now();
-                                            toast_until = None;
-                                        }
-                                    }
-                                    BroadcastCmd::SetLock(l) => {
-                                        locked = l;
-                                        page_started = Instant::now();
-                                        update_st(&|s| s.locked = locked);
-                                    }
-                                    BroadcastCmd::ProgramAction { page_id, action } => {
-                                        if let Some(pg) = profile.pages.iter().find(|p| p.id == page_id) {
-                                            ctx.focus_action(pg, &action);
-                                            next_due = Instant::now();
-                                        }
-                                    }
-                                    BroadcastCmd::Notify { title, body, badge, accent, duration_sec } => {
-                                        let until = Instant::now() + Duration::from_secs_f64(duration_sec.clamp(1.0, 120.0));
-                                        toast_until = Some((until, None, Some((title, body, badge, accent)), false));
-                                        next_due = Instant::now();
-                                    }
-                                    BroadcastCmd::PushImage { image, duration_sec } => {
-                                        let until = Instant::now() + Duration::from_secs_f64(duration_sec.clamp(1.0, 120.0));
-                                        toast_until = Some((until, Some(image), None, false));
-                                        next_due = Instant::now();
-                                    }
-                                }
-                            }
-                            if stop {
-                                break;
-                            }
-
-                            // Screen protection policy (~1 Hz)
-                            if last_policy_check.elapsed() >= Duration::from_secs(1) {
-                                last_policy_check = Instant::now();
-                                let (should_blank, eff_b) = compute_screen_policy(
-                                    base_brightness,
-                                    &settings,
-                                    &Local::now(),
-                                    None,
-                                    None,
-                                );
-                                if should_blank && !blanked {
-                                    if screen.clear().is_err() {
-                                        break;
-                                    }
-                                    blanked = true;
-                                    applied_bright = 0;
-                                    update_st(&|s| {
-                                        s.blanked = true;
-                                        s.effective_brightness = 0;
-                                        s.message = "锁屏保护：已熄屏".into();
-                                    });
-                                } else if !should_blank && blanked {
-                                    blanked = false;
-                                    if screen.set_brightness(eff_b).is_err() {
-                                        break;
-                                    }
-                                    applied_bright = eff_b;
-                                    screen.invalidate_cache();
-                                    next_due = Instant::now();
-                                    update_st(&|s| {
-                                        s.blanked = false;
-                                        s.effective_brightness = eff_b;
-                                        s.message = format!("已恢复小屏显示 ({eff_b}%)");
-                                    });
-                                } else if !should_blank && eff_b != applied_bright {
-                                    if screen.set_brightness(eff_b).is_err() {
-                                        break;
-                                    }
-                                    applied_bright = eff_b;
-                                    update_st(&|s| {
-                                        s.effective_brightness = eff_b;
-                                        s.message = if eff_b < base_brightness {
-                                            format!("护屏降亮：{eff_b}%")
-                                        } else {
-                                            format!("已恢复亮度：{eff_b}%")
-                                        };
-                                    });
-                                }
-                            }
-
-                            if blanked {
-                                last_frame = None;
-                                wake = last_policy_check + Duration::from_secs(1);
-                                continue;
-                            }
-
-                            // Clear expired toast
-                            if let Some((until, _, _, _)) = toast_until.as_ref() {
-                                if Instant::now() >= *until {
-                                    toast_until = None;
-                                    screen.invalidate_cache();
-                                    next_due = Instant::now();
-                                }
-                            }
-
-                            let enabled: Vec<_> =
-                                profile.pages.iter().filter(|p| p.enabled).collect();
-                            wake = last_policy_check + Duration::from_secs(1);
-                            if let Some((until, ..)) = &toast_until {
-                                last_frame = None;
-                                wake = wake.min(*until);
-                            }
-                            if !enabled.is_empty() {
-                                if idx >= enabled.len() {
-                                    idx = 0;
-                                }
-                                let dur = Duration::from_secs_f64(enabled[idx].duration.max(0.5));
-                                if toast_until.is_none()
-                                    && !locked
-                                    && enabled.len() > 1
-                                    && page_started.elapsed() >= dur
-                                {
-                                    last_frame = None;
-                                    idx = (idx + 1) % enabled.len();
-                                    page_started = Instant::now();
-                                    next_due = Instant::now();
-                                }
-                            }
-
-                            if !locked && enabled.len() > 1 && toast_until.is_none() {
-                                let end = page_started + Duration::from_secs_f64(enabled[idx].duration.max(0.5));
-                                wake = wake.min(end);
-                                if end.saturating_duration_since(Instant::now()) <= Duration::from_secs(2) {
-                                    match enabled[(idx + 1) % enabled.len()].program.as_str() {
-                                        "system_monitor" => ctx.system.request_sample(),
-                                        "now_playing" => ctx.media.request_sample(),
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            if Instant::now() >= next_due {
-                                let render_res: Option<(Canvas2x, f64, String, String)> =
-                                    if let Some((_, ref img_opt, ref txt_opt, ref mut rendered)) = toast_until {
-                                        if !*rendered {
-                                            *rendered = true;
-                                            let c = if let Some(img) = img_opt {
-                                                let mut cv = Canvas2x::new(Arc::clone(&ctx.fonts));
-                                                cv.fill_theme_bg(&current_theme);
-                                                cv.blit_rgba_cover(img, 0.0, 0.0, 428.0, 140.0, 0.0);
-                                                cv
-                                            } else if let Some((t, b, bd, ac)) = txt_opt {
-                                                render_notification_card(
-                                                    Arc::clone(&ctx.fonts),
-                                                    &current_theme,
-                                                    t,
-                                                    b,
-                                                    bd,
-                                                    ac,
-                                                )
-                                            } else {
-                                                Canvas2x::new(Arc::clone(&ctx.fonts))
-                                            };
-                                            Some((c, 0.2, "toast".into(), "通知插播".into()))
-                                        } else {
-                                            None
-                                        }
-                                    } else if let Some(pg) = enabled.get(idx) {
-                                        let interval = ctx.refresh_interval_for(&pg.program);
-                                        let key = ctx.frame_key(pg, &current_theme);
-                                        if key.is_some() && last_frame == key {
-                                            next_due = Instant::now() + Duration::from_secs_f64(interval);
-                                            wake = wake.min(next_due);
-                                            continue;
-                                        }
-                                        last_frame = key;
-                                        let cv = ctx.render_page(pg, &current_theme);
-                                        Some((cv, interval, pg.id.clone(), pg.name.clone()))
-                                    } else {
-                                        None
-                                    };
-
-                                if let Some((canvas, interval, pid, pname)) = render_res {
-                                    let rgb = canvas.to_rgb888();
-                                    match screen.push_rgb888(&rgb) {
-                                        Ok(changed) => {
-                                            update_st(&|s| {
-                                                s.renders += 1;
-                                                if changed > 0 {
-                                                    s.updates += 1;
-                                                    s.chunks += changed as u64;
-                                                }
-                                                if pid != "toast" {
-                                                    s.active_index = idx;
-                                                    s.active_page_id = pid.clone();
-                                                    s.active_page_name = pname.clone();
-                                                }
-                                                s.locked = locked;
-                                            });
-                                        }
-                                        Err(e) => {
-                                            update_st(&|s| {
-                                                s.connected = false;
-                                                s.reconnecting = true;
-                                                s.error = Some(e.clone());
-                                                s.message = format!("连接断开，{backoff:.0}s 后重试…");
-                                            });
-                                            break;
-                                        }
-                                    }
-                                    next_due = Instant::now() + Duration::from_secs_f64(interval.max(0.03));
-                                } else {
-                                    next_due = Instant::now() + Duration::from_millis(120);
-                                }
-                            }
-
-                            if toast_until.is_none() && !enabled.is_empty() {
-                                wake = wake.min(next_due);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        if stop {
-                            break;
-                        }
-                        update_st(&|s| {
-                            s.connected = false;
-                            s.reconnecting = true;
-                            s.error = Some(e.clone());
-                            s.message = format!("未连接，{backoff:.0}s 后重试：{e}");
-                        });
-                        if backoff == 1.0 {
-                            crate::log_startup_error(&format!("小屏连接失败，将自动重试：{e}"));
-                        }
-                        let deadline = Instant::now() + Duration::from_secs_f64(backoff);
-                        while Instant::now() < deadline && !stop {
-                            if let Ok(BroadcastCmd::Stop) = rx.try_recv() {
-                                stop = true;
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                        backoff = (backoff * 2.0).min(5.0);
-                    }
-                }
-            }
-
-            update_st(&|s| {
-                s.running = false;
-                s.connected = false;
-                s.reconnecting = false;
-                s.blanked = false;
-                s.message = "轮播已停止 · 小屏保持最后一帧".into();
+            let mut playback = Playback::new(initial_profile, initial_settings);
+            run(&mut playback, &ctx, &rx, &status, &changed, |port| {
+                let mut screen = LumasyncScreen::open(port)?;
+                let firmware = screen.handshake()?;
+                Ok((screen, firmware))
             });
         })
         .expect("spawn broadcast thread");
-
     BroadcastHandle {
         tx,
         status: shared_status,
         join: Some(join),
+    }
+}
+
+fn run(
+    player: &mut Playback,
+    ctx: &RenderContext,
+    rx: &Receiver<BroadcastCmd>,
+    status: &Mutex<BroadcastStatus>,
+    changed: &StateChanged,
+    mut open: impl FnMut(Option<&str>) -> Result<(LumasyncScreen, String), String>,
+) {
+    let update = |f: &dyn Fn(&mut BroadcastStatus)| {
+        if let Ok(mut s) = status.lock() {
+            f(&mut s);
+        }
+    };
+    update(&|s| {
+        *s = BroadcastStatus {
+            running: true,
+            message: "正在连接小屏…".into(),
+            ..Default::default()
+        };
+        player.publish(s);
+    });
+    changed(true, player.locked);
+    let mut retry = Duration::from_secs(1);
+    let mut retry_at = Instant::now();
+    let mut screen: Option<LumasyncScreen> = None;
+    let mut brightness = None;
+    let mut blanked = false;
+    let mut policy_due = Instant::now();
+    let mut frame_due = Instant::now();
+    let mut last_frame = None;
+    let mut theme = ScreenTheme::from_id(&player.settings.theme, &player.settings.wallpaper_path);
+    let mut wake = Instant::now();
+
+    'running: loop {
+        let pending = match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
+            Ok(cmd) => Some(cmd),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        if let Some(first) = pending {
+            let old_port = player.settings.port.clone();
+            let old_lock = player.locked;
+            let mut settings_changed = false;
+            let mut redraw = false;
+            for cmd in std::iter::once(first).chain(rx.try_iter()) {
+                redraw |= !matches!(
+                    cmd,
+                    BroadcastCmd::SetBrightness(_) | BroadcastCmd::SetLock(_)
+                );
+                settings_changed |= matches!(cmd, BroadcastCmd::UpdateSettings(_));
+                if !player.apply(cmd, ctx) {
+                    break 'running;
+                }
+            }
+            if settings_changed {
+                theme =
+                    ScreenTheme::from_id(&player.settings.theme, &player.settings.wallpaper_path);
+                if old_port != player.settings.port {
+                    screen = None;
+                    retry_at = Instant::now();
+                    retry = Duration::from_secs(1);
+                }
+            }
+            update(&|s| player.publish(s));
+            if player.locked != old_lock {
+                changed(true, player.locked);
+            }
+            policy_due = Instant::now();
+            if redraw {
+                frame_due = Instant::now();
+                last_frame = None;
+            }
+        }
+        if screen.is_none() && Instant::now() < retry_at {
+            wake = retry_at;
+            continue;
+        }
+
+        let result = (|| -> Result<(), String> {
+            if screen.is_none() {
+                let port = player.settings.port.trim();
+                let (device, firmware) =
+                    open((!port.is_empty() && port != "自动").then_some(port))?;
+                update(&|s| {
+                    s.port = device.port_name.clone();
+                    s.firmware = firmware.clone();
+                });
+                screen = Some(device);
+                brightness = None;
+                blanked = false;
+                last_frame = None;
+                if let Some(toast) = &mut player.toast {
+                    toast.rendered = false;
+                }
+                policy_due = Instant::now();
+                frame_due = Instant::now();
+                player.started = Instant::now();
+            }
+            let screen = screen.as_mut().unwrap();
+            if Instant::now() >= policy_due {
+                let initial = brightness.is_none();
+                let (blank, effective) = compute_screen_policy(
+                    player.profile.brightness,
+                    &player.settings,
+                    &Local::now(),
+                    None,
+                    None,
+                );
+                let effective = if blank { 0 } else { effective };
+                if initial || blank != blanked || brightness != Some(effective) {
+                    if !blank {
+                        screen.set_brightness(effective)?;
+                    }
+                    if blank || initial {
+                        screen.clear()?;
+                    }
+                    if blank != blanked {
+                        screen.invalidate_cache();
+                        last_frame = None;
+                        if let Some(toast) = &mut player.toast {
+                            toast.rendered = false;
+                        }
+                        frame_due = Instant::now();
+                    }
+                    if initial {
+                        crate::log_startup_error(&format!("小屏已连接：{}", screen.port_name));
+                        retry = Duration::from_secs(1);
+                    }
+                    brightness = Some(effective);
+                    blanked = blank;
+                    update(&|s| {
+                        s.connected = true;
+                        s.reconnecting = false;
+                        s.error = None;
+                        s.blanked = blank;
+                        s.effective_brightness = effective;
+                        s.message = if blank {
+                            "锁屏保护：已熄屏".into()
+                        } else if effective < player.profile.brightness {
+                            format!("护屏降亮：{effective}%")
+                        } else {
+                            format!("已连接 {} · {}", s.firmware, s.port)
+                        };
+                    });
+                }
+                policy_due = Instant::now() + Duration::from_secs(1);
+            }
+            wake = policy_due;
+            if blanked {
+                return Ok(());
+            }
+
+            let mut push = |canvas: Canvas2x| -> Result<(), String> {
+                let chunks = screen.push_rgb888(&canvas.to_rgb888())?;
+                update(&|s| {
+                    s.renders += 1;
+                    s.updates += u64::from(chunks > 0);
+                    s.chunks += chunks as u64;
+                });
+                Ok(())
+            };
+            if let Some(toast) = &mut player.toast {
+                last_frame = None;
+                if Instant::now() < toast.until {
+                    if !toast.rendered {
+                        push(toast.render(ctx, &theme))?;
+                        toast.rendered = true;
+                    }
+                    wake = wake.min(toast.until);
+                    return Ok(());
+                }
+                player.toast = None;
+                frame_due = Instant::now();
+            }
+            let count = player.pages().count();
+            if count == 0 {
+                return Ok(());
+            }
+            if !player.locked && count > 1 {
+                let duration = |p: &Playback| {
+                    Duration::from_secs_f64(
+                        p.pages().nth(p.idx).unwrap().duration.clamp(0.5, 86400.0),
+                    )
+                };
+                if player.started.elapsed() >= duration(player) {
+                    player.select((player.idx + 1) % count);
+                    update(&|s| player.publish(s));
+                    frame_due = Instant::now();
+                    last_frame = None;
+                }
+                let end = player.started + duration(player);
+                wake = wake.min(end);
+                if end.saturating_duration_since(Instant::now()) <= Duration::from_secs(2) {
+                    match player
+                        .pages()
+                        .nth((player.idx + 1) % count)
+                        .unwrap()
+                        .program
+                        .as_str()
+                    {
+                        "system_monitor" => ctx.system.request_sample(),
+                        "now_playing" => ctx.media.request_sample(),
+                        _ => {}
+                    }
+                }
+            }
+            if Instant::now() >= frame_due {
+                let pg = player.pages().nth(player.idx).unwrap();
+                let key = ctx.frame_key(pg, &theme);
+                if key.is_none() || last_frame != key {
+                    push(ctx.render_page(pg, &theme))?;
+                    last_frame = key;
+                }
+                frame_due =
+                    Instant::now() + Duration::from_secs_f64(ctx.refresh_interval_for(&pg.program));
+            }
+            wake = wake.min(frame_due);
+            Ok(())
+        })();
+        if let Err(e) = result {
+            screen = None;
+            update(&|s| {
+                s.connected = false;
+                s.reconnecting = true;
+                s.error = Some(e.clone());
+                s.effective_brightness = 0;
+                s.message = format!("未连接，{}s 后重试：{e}", retry.as_secs());
+            });
+            if retry == Duration::from_secs(1) {
+                #[cfg(not(test))]
+                crate::log_startup_error(&format!("小屏连接失败，将自动重试：{e}"));
+            }
+            retry_at = Instant::now() + retry;
+            retry = (retry * 2).min(Duration::from_secs(5));
+            wake = retry_at;
+        }
+    }
+    update(&|s| {
+        s.running = false;
+        s.connected = false;
+        s.reconnecting = false;
+        s.blanked = false;
+        s.locked = false;
+        s.message = "轮播已停止 · 小屏保持最后一帧".into();
+    });
+    changed(false, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commands_during_retry_survive_in_order_and_stop_interrupts_wait() {
+        let ctx = RenderContext::new("sans".into());
+        let mut initial = Profile::default();
+        initial.pages[0].enabled = false;
+        let mut next = initial.clone();
+        next.pages.swap(1, 2);
+        next.brightness = 48;
+        let mut player = Playback::new(initial, AppSettings::default());
+        let (tx, rx) = mpsc::channel();
+        let status = Mutex::new(BroadcastStatus::default());
+        let mut attempts = 0;
+        let changed: StateChanged = Arc::new(|_, _| {});
+        let start = Instant::now();
+        run(&mut player, &ctx, &rx, &status, &changed, |port| {
+            attempts += 1;
+            match attempts {
+                1 => {
+                    tx.send(BroadcastCmd::NextPage).unwrap();
+                    tx.send(BroadcastCmd::UpdateProfile(next.clone())).unwrap();
+                    tx.send(BroadcastCmd::SetBrightness(70)).unwrap();
+                    tx.send(BroadcastCmd::SetLock(true)).unwrap();
+                    tx.send(BroadcastCmd::UpdateSettings(AppSettings {
+                        port: "COM999".into(),
+                        ..Default::default()
+                    }))
+                    .unwrap();
+                }
+                2 => {
+                    assert_eq!(port, Some("COM999"));
+                    let s = status.lock().unwrap();
+                    assert!(s.reconnecting && s.locked);
+                    assert_eq!(s.active_index, 0);
+                    assert_eq!(s.active_page_id, "media_default");
+                    assert_eq!(s.brightness, 70);
+                    tx.send(BroadcastCmd::PrevPage).unwrap();
+                    tx.send(BroadcastCmd::Stop).unwrap();
+                }
+                _ => panic!("stop was lost"),
+            }
+            Err("simulated disconnect".into())
+        });
+        assert_eq!(attempts, 2);
+        assert_eq!(player.idx, 2);
+        assert!(!status.lock().unwrap().running);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn empty_profile_then_reordering_keeps_page_index_valid() {
+        let ctx = RenderContext::new("sans".into());
+        let mut p = Playback::new(Profile::default(), AppSettings::default());
+        p.apply(BroadcastCmd::SelectPage(12), &ctx);
+        let empty = Profile {
+            pages: vec![],
+            ..Profile::default()
+        };
+        p.apply(BroadcastCmd::UpdateProfile(empty), &ctx);
+        p.apply(BroadcastCmd::PrevPage, &ctx);
+        p.apply(BroadcastCmd::UpdateProfile(Profile::default()), &ctx);
+        assert_eq!(p.idx, 0);
+        p.apply(BroadcastCmd::SetBrightness(255), &ctx);
+        assert_eq!(p.profile.brightness, 100);
     }
 }
