@@ -210,7 +210,6 @@ impl Default for Profile {
                     duration: 8.0,
                     enabled: true,
                     settings: serde_json::from_value(serde_json::json!({
-                        "network_refresh": 0.5,
                         "show_gpu": true
                     }))
                     .unwrap_or_default(),

@@ -132,16 +132,6 @@ pub fn builtin_schemas() -> Vec<ProgramSchema> {
             description: "重排宽松布局的实时仪表盘：CPU/频率、NVIDIA GPU 占用/温度/显存、内存、磁盘、网速。".into(),
             refresh_interval: 0.35,
             fields: vec![
-                FieldDef {
-                    key: "network_refresh".into(),
-                    label: "网速采样间隔（秒）".into(),
-                    kind: "float".into(),
-                    default: Value::from(0.5),
-                    min: Some(0.2),
-                    max: Some(5.0),
-                    choices: vec![],
-                    help: "".into(),
-                },
                 field("show_gpu", "显示 GPU 占用与温度（NVIDIA）", "bool", Value::Bool(true), ""),
             ],
             source: "内置 (Rust)".into(),

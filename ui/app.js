@@ -10,7 +10,6 @@ const state = {
   ports: [],
   autostart: {},
   status: {},
-  apiPort: null,
   selectedIdx: 0,
   dirty: false,
   unapplied: false,
@@ -33,16 +32,16 @@ function setStatus(msg, isError = false) {
 const draftKey = "lumasync.editorDraft.v1";
 let editTimer;
 let profileBusy = false;
+let savedProfile, appliedProfile;
 
 function setDirty(flag, unapplied = state.unapplied) {
   const changed = state.dirty !== flag;
   state.dirty = flag;
   state.unapplied = flag && unapplied;
   $("dirtyBadge").classList.toggle("hidden", !flag);
-  $("dirtyBadge").textContent = state.unapplied ? "● 草稿未应用" : "● 未保存更改";
-  $("editHint").classList.toggle("draft", state.unapplied);
-  $("editHint").textContent = state.unapplied ? "仅预览草稿 · 应用后更新小屏" :
-    flag ? "已应用 · 保存方案后下次启动仍生效" : "编辑时自动预览，应用后更新小屏";
+  $("dirtyBadge").textContent = state.unapplied ? "● 草稿未应用" : "● 已应用，未保存";
+  $("saveProfileBtn").disabled = !flag;
+  $("applyChangesBtn").disabled = !state.unapplied;
   if (changed) invoke("set_editor_dirty", { dirty: flag }).catch((err) => setStatus(String(err), true));
   if (!flag) clearTimeout(editTimer);
   try {
@@ -56,10 +55,15 @@ function setDirty(flag, unapplied = state.unapplied) {
   }
 }
 
+function refreshDraftState() {
+  const edited = JSON.stringify(state.profile);
+  setDirty(edited !== savedProfile || edited !== appliedProfile, edited !== appliedProfile);
+}
+
 function captureEdit(event) {
   if (!currentPage() || profileBusy) return;
   collectInspectorIntoCurrent();
-  setDirty(true, true);
+  refreshDraftState();
   clearTimeout(editTimer);
   clearTimeout(state.previewTimer);
   ++previewRequest;
@@ -77,11 +81,14 @@ async function liveStructure(message) {
   refreshThumbnails();
   tickPreview();
   if (state.unapplied) {
-    setStatus(message + " · 点击应用或保存后更新小屏");
+    setStatus(message);
     return;
   }
   try {
+    const sent = JSON.stringify(state.profile);
     await invoke("update_profile_live", { profile: state.profile });
+    appliedProfile = sent;
+    refreshDraftState();
     setStatus(message);
   } catch (err) {
     setDirty(true, true);
@@ -131,6 +138,7 @@ async function profileCommand(action, target = "") {
       profile: action === "save" || action === "copy" ? state.profile : null,
     });
     state.profile = data.profile;
+    savedProfile = appliedProfile = JSON.stringify(state.profile);
     state.profiles = data.profiles;
     state.profileStem = state.settings.last_profile = data.profile_stem;
     if (action === "load" || action === "delete") state.selectedIdx = 0;
@@ -270,9 +278,12 @@ function renderTopControls() {
     pSel.appendChild(opt);
   }
 
+  if (state.settings.port && !pSel.value) {
+    pSel.add(new Option(state.settings.port + "（离线）", state.settings.port, true, true));
+  }
   renderThemePills();
   renderAutostart();
-  renderStatsBar();
+  $("statsText").textContent = `v${state.version}`;
 }
 
 function renderThemePills() {
@@ -300,7 +311,6 @@ function renderThemePills() {
       renderThemePills();
       refreshThumbnails();
       tickPreview();
-      setStatus(`主题已切换：${btn.textContent}`);
     };
     wrap.appendChild(btn);
   }
@@ -320,10 +330,7 @@ function renderAutostart() {
     badge.textContent = "系统已禁用";
     badge.title = "请在任务管理器 → 启动应用中启用 Lumasync Studio";
     badge.classList.add("warn");
-  } else if (st.enabled && st.matches_current) {
-    badge.textContent = st.method === "startup_folder" ? "已开(目录)" : "已开启";
-    badge.classList.add("ok");
-  } else if (st.enabled) {
+  } else if (st.enabled && !st.matches_current) {
     badge.textContent = "需检查";
     badge.title = "启动路径或参数不匹配，关闭后重新开启可修复";
     badge.classList.add("warn");
@@ -331,18 +338,15 @@ function renderAutostart() {
     badge.textContent = "受限";
     badge.classList.add("warn");
   } else {
-    badge.textContent = "关闭";
+    badge.textContent = "";
+    badge.classList.add("hidden");
   }
-}
-
-function renderStatsBar() {
-  const api = state.apiPort ? `API :${state.apiPort}` : "API 关";
-  $("statsText").textContent = `v${state.version}  #${state.build} · ${api} · ${state.schemas.length} 个程序`;
 }
 
 async function showDiagnostics() {
   const dialog = $("diagnosticsDialog");
   if (!dialog.open) dialog.showModal();
+  $("diagAction").textContent = "";
   $("refreshDiag").disabled = true;
   $("diagnosticsTime").textContent = "正在检查本次运行状态…";
   const rows = $("diagRows");
@@ -367,6 +371,8 @@ async function showDiagnostics() {
     $("diagnosticsTime").textContent = "检查于 " + new Date().toLocaleTimeString() + " · 进程 " + d.pid;
     row("当前版本", "v" + d.version + " · 构建 " + d.build);
     row("可执行文件", d.exe);
+    row("内容程序", state.schemas.length + " 个");
+    row("小屏输出", "428×140 · RGB565 · 2× 渲染" + (st.running ? " · " + st.chunks + " 块" : ""));
     row("小屏串口", port, st.connected ? "ok" : st.reconnecting ? "warn" : "");
     row("播放状态", !st.running ? "已停止" : st.blanked ? "护屏中" : st.reconnecting ? "等待连接" :
       (st.locked ? "已锁页" : "轮播中") + " · 亮度 " + st.effective_brightness + "%");
@@ -403,6 +409,7 @@ function renderPlaylist() {
       (i === state.selectedIdx ? " selected" : "") +
       (pg.enabled === false ? " disabled" : "");
     card.draggable = true;
+    card.title = "拖动或按 Ctrl+Shift+↑/↓ 排序";
     card.dataset.index = String(i);
     card.tabIndex = 0;
     card.setAttribute("role", "button");
@@ -484,19 +491,21 @@ function escapeHtml(s) {
     .replaceAll('"', "&quot;");
 }
 
+let originalSettings;
+
 function renderInspector() {
   const pg = currentPage();
   const form = $("inspectorForm");
   form.innerHTML = "";
+  originalSettings = pg && JSON.parse(savedProfile).pages.find((page) => page.id === pg.id)?.settings;
+  $("clockOptions").classList.toggle("hidden", pg?.program !== "clock_weather");
   if (!pg) {
-    $("inspectorType").textContent = "—";
     $("inspectorDesc").textContent = "请点击左侧「＋ 添加内容」";
     $("focusBar").classList.add("hidden");
     return;
   }
   const schema = schemaFor(pg.program);
-  $("inspectorType").textContent = pg.program;
-  $("inspectorDesc").textContent = schema ? schema.description : "未找到该内容程序的定义";
+  $("inspectorDesc").textContent = schema ? schema.name : "未找到该内容程序的定义";
   $("pageNameInput").value = pg.name || "";
   $("pageDurationInput").value = pg.duration ?? 8;
   $("pageEnabledInput").checked = pg.enabled !== false;
@@ -607,6 +616,7 @@ function collectInspectorIntoCurrent() {
   if (!pg.settings) pg.settings = {};
 
   if (schema) {
+    // Keep omitted defaults implicit, including when an edit is reverted.
     for (const f of schema.fields) {
       const el = $("inspectorForm").querySelector(`[data-key="${f.key}"]`);
       if (!el) continue;
@@ -614,6 +624,7 @@ function collectInspectorIntoCurrent() {
       else if (f.type === "int") pg.settings[f.key] = Math.round(Number(el.value) || 0);
       else if (f.type === "float") pg.settings[f.key] = Number(el.value) || 0;
       else pg.settings[f.key] = el.value;
+      if (originalSettings && !(f.key in originalSettings) && pg.settings[f.key] === f.default) delete pg.settings[f.key];
     }
   }
 }
@@ -624,12 +635,12 @@ async function applyChanges() {
   try {
     const sent = JSON.stringify(state.profile);
     await invoke("update_profile_live", { profile: state.profile });
-    if (sent !== JSON.stringify(state.profile)) return;
-    setDirty(true, false);
+    appliedProfile = sent;
+    refreshDraftState();
     renderPlaylist();
     refreshThumbnails();
     tickPreview();
-    setStatus(state.status.running ? "已应用到轮播 · 保存方案后下次启动仍生效" : "已应用 · 启动轮播后生效");
+    setStatus("就绪");
   } catch (err) {
     setDirty(true, true);
     setStatus("应用失败 · " + (err?.message || err), true);
@@ -639,7 +650,6 @@ async function applyChanges() {
 function applyBrightnessPreviewFilter() {
   const v = Number($("brightnessSlider").value) || 0;
   $("brightnessValue").textContent = `${v}%`;
-  $("bezelSpec").textContent = `${v}% · 428×140 RGB565`;
   const filter = 0.2 + 0.8 * (v / 100);
   $("previewImg").style.filter = `brightness(${filter.toFixed(2)})`;
   $("ambientGlow").style.opacity = String((0.03 + 0.16 * (v / 100)).toFixed(2));
@@ -722,7 +732,6 @@ async function tickPreview() {
       else if (last !== res.photo_version) refreshThumbnails();
     }
     $("ambientGlow").style.background = res.accent;
-    $("previewMeta").textContent = `${pg.program} · 428×140 (2× 渲染)`;
     state.previewTimer = setTimeout(tickPreview, Math.max(1, Math.min(res.refresh_ms, 60000)));
   } catch (e) {
     if (request === previewRequest) state.previewTimer = setTimeout(tickPreview, 1000);
@@ -739,6 +748,12 @@ async function pollStatus() {
     led.className = "status-led";
     bezelLed.classList.toggle("live", !!st.running && !!st.connected);
 
+    runBtn.disabled = false;
+    $("pageNav").classList.toggle("hidden", !st.running);
+    $("pushOnceBtn").classList.toggle("hidden", !!st.running);
+    $("pushPosterBtn").classList.toggle("hidden", !!st.running);
+    $("testNotifyBtn").classList.toggle("hidden", !st.running);
+    $("testNotifyBtn").disabled = !st.connected || !!st.blanked;
     if (st.running) {
       runBtn.textContent = "■ 停止轮播";
       runBtn.classList.add("stop");
@@ -749,26 +764,25 @@ async function pollStatus() {
       } else if (st.connected) {
         led.classList.add("ok");
         $("connTitle").textContent = "轮播中 · 已连接";
-        $("connSub").textContent = `${st.firmware} · ${st.port}`;
+        $("connSub").textContent = st.port;
       } else {
         led.classList.add("warn");
         $("connTitle").textContent = "断开 · 正在重连";
         $("connSub").textContent = st.error || "重试中…";
       }
-      $("activeBroadcastLabel").textContent = st.active_page_name
-        ? `▶ ${String(st.active_index + 1).padStart(2, "0")} ${st.active_page_name}${st.locked ? " [已锁定]" : ""} · ${st.chunks} 块`
-        : st.message;
+      $("activeBroadcastLabel").textContent = st.blanked ? "护屏中" : !st.connected ? "等待连接" :
+        st.active_page_name ? `正在播放 · ${st.active_page_name}${st.locked ? "（已锁定）" : ""}` : "准备播放";
     } else {
-      runBtn.textContent = "▶ 开始轮播到小屏";
+      runBtn.textContent = "▶ 开始轮播";
       runBtn.classList.remove("stop");
       if (st.error) {
         led.classList.add("err");
         $("connTitle").textContent = "待机 · 上次异常";
       } else {
-        $("connTitle").textContent = "待机 · 串口未占用";
+        $("connTitle").textContent = "待机";
       }
-      $("connSub").textContent = st.port ? `${st.firmware} · ${st.port}` : "自动检测 1A86:FE0C";
-      $("activeBroadcastLabel").textContent = "未在广播 · 当前仅在本窗口预览";
+      $("connSub").textContent = state.settings.port || "自动检测";
+      $("activeBroadcastLabel").textContent = "待机";
     }
     $("connSub").title = $("connSub").textContent;
     const lockBtn = $("lockPageBtn");
@@ -782,9 +796,7 @@ async function pollStatus() {
 async function saveSettingsSilent() {
   const res = await invoke("save_app_settings_cmd", { settings: state.settings });
   state.settings = res.settings;
-  state.apiPort = res.api_port;
   state.autostart = res.autostart;
-  renderStatsBar();
   renderAutostart();
   return res.autostart_update_error || null;
 }
@@ -796,11 +808,11 @@ function openAddModal() {
   const showDetail = (s) => {
     state.catalogSelected = s;
     const fieldsHtml = s.fields.length
-      ? `<ul class="catalog-fields">${s.fields.map((f) => `<li>${escapeHtml(f.label)} <span class="mono-meta">(${f.type})</span></li>`).join("")}</ul>`
+      ? `<ul class="catalog-fields">${s.fields.map((f) => `<li>${escapeHtml(f.label)}</li>`).join("")}</ul>`
       : `<p class="mono-meta">无额外配置项</p>`;
     $("catalogDetail").innerHTML = `
       <h4>${escapeHtml(s.name)}</h4>
-      <div class="catalog-meta">${escapeHtml(s.type_id)} · ${escapeHtml(s.category)} · v${escapeHtml(s.version)} · ${escapeHtml(s.source)}</div>
+      <div class="catalog-meta">${escapeHtml(s.category || "")}</div>
       <p>${escapeHtml(s.description)}</p>
       <div class="group-label">可配置字段</div>
       ${fieldsHtml}
@@ -842,6 +854,14 @@ async function confirmAddProgram() {
   await liveStructure(`已添加内容程序 · ${s.name}`);
 }
 
+function updateSettingsFields() {
+  $("setLockAction").closest(".inline-fields").classList.toggle("hidden", !$("setLockDim").checked);
+  $("setLockBright").closest("label").classList.toggle("hidden", $("setLockAction").value !== "dim");
+  $("setIdleBright").closest("label").classList.toggle("hidden", Number($("setIdleMin").value) <= 0);
+  $("setNightStart").closest(".inline-fields").classList.toggle("hidden", !$("setNightEnabled").checked);
+  $("setApiPort").closest(".inline-fields").classList.toggle("hidden", !$("setApiEnabled").checked);
+}
+
 function openSettingsModal() {
   const s = state.settings;
   $("setMinTray").checked = !!s.minimize_to_tray;
@@ -859,6 +879,8 @@ function openSettingsModal() {
   $("setWallpaper").value = s.wallpaper_path || "";
   $("setApiEnabled").checked = !!s.local_api_enabled;
   $("setApiPort").value = s.local_api_port ?? 18428;
+  $("pluginResult").textContent = "";
+  updateSettingsFields();
   $("settingsModal").classList.remove("hidden");
 }
 
@@ -869,7 +891,6 @@ async function handleAutostartToggle() {
     const st = await invoke("set_autostart", { enabled: desired, method: "registry" });
     state.autostart = st;
     renderAutostart();
-    setStatus(desired ? "已开启开机自启（注册表）" : "已关闭开机自启");
   } catch (err) {
     try {
       state.autostart = await invoke("get_autostart_status");
@@ -908,7 +929,12 @@ async function requestQuit() {
 
 function wireEvents() {
   $("exitBtn").onclick = requestQuit;
-  $("quitStudioBtn").onclick = requestQuit;
+  $("settingsModal").addEventListener("input", updateSettingsFields);
+  const connection = $("connection");
+  document.addEventListener("pointerdown", (e) => {
+    if (!connection.contains(e.target)) connection.open = false;
+  });
+  connection.ontoggle = () => { $("portResult").textContent = ""; };
   document.querySelectorAll("[data-close]").forEach((btn) => {
     btn.onclick = () => $(btn.dataset.close).classList.add("hidden");
   });
@@ -922,21 +948,25 @@ function wireEvents() {
   window.__TAURI__.event?.listen("editor-quit-request", requestQuit);
 
   $("rescanBtn").onclick = async () => {
-    const res = await invoke("rescan_plugins");
+    let res;
+    try {
+      res = await invoke("rescan_plugins");
+    } catch (err) {
+      $("pluginResult").textContent = String(err);
+      return;
+    }
     state.schemas = res.schemas;
     state.pluginRevision++;
-    renderStatsBar();
     refreshThumbnails();
     tickPreview();
     renderInspector();
-    if (res.errors && res.errors.length) {
-      setStatus(`已重扫插件（外部 ${res.external_count} 个，错误 ${res.errors.length} 个）`, true);
-    } else {
-      setStatus(`已重扫插件：内置 + ${res.external_count} 个外部插件`);
-    }
+    $("pluginResult").textContent = `外部插件 ${res.external_count} 个` +
+      (res.errors?.length ? `，${res.errors.length} 个错误` : "");
   };
 
-  $("openPluginDirBtn").onclick = () => invoke("open_plugin_dir");
+  $("openPluginDirBtn").onclick = () => invoke("open_plugin_dir").catch((err) => {
+    $("pluginResult").textContent = String(err);
+  });
   $("openSettingsBtn").onclick = openSettingsModal;
   $("autostartToggle").onchange = handleAutostartToggle;
 
@@ -971,7 +1001,6 @@ function wireEvents() {
       renderThemePills();
       refreshThumbnails();
       tickPreview();
-      setStatus(`时钟样式已切换：${btn.textContent.trim()}`);
     };
   });
 
@@ -996,7 +1025,7 @@ function wireEvents() {
   $("toggleRunBtn").onclick = async () => {
     if (state.status.running) {
       await invoke("stop_broadcast");
-      setStatus("正在停止轮播…");
+      await pollStatus();
     } else {
       if (state.unapplied) {
         const choice = await choose("将草稿应用到轮播？", "选择小屏要播放的内容。", "应用并启动", "使用上次已应用内容");
@@ -1007,7 +1036,7 @@ function wireEvents() {
         }
       }
       await invoke("start_broadcast", { port: state.settings.port || null });
-      setStatus("正在启动轮播…");
+      await pollStatus();
     }
   };
 
@@ -1029,13 +1058,12 @@ function wireEvents() {
 
   $("pushPosterBtn").onclick = async () => {
     try {
-      const msg = await invoke("push_poster_once", {
+      $("diagAction").textContent = await invoke("push_poster_once", {
         brightness: Number($("brightnessSlider").value),
         port: state.settings.port || null,
       });
-      setStatus(msg);
     } catch (err) {
-      setStatus(String(err), true);
+      $("diagAction").textContent = String(err);
     }
   };
 
@@ -1045,12 +1073,17 @@ function wireEvents() {
       e.target.value = state.settings.port || "";
       return;
     }
-    setStatus(`串口已设为：${e.target.value || "自动检测"}`);
+    connection.open = false;
+    pollStatus();
   };
   $("refreshPortsBtn").onclick = async () => {
-    state.ports = await invoke("list_ports_cmd");
-    renderTopControls();
-    setStatus(`已扫描串口：${state.ports.length} 个`);
+    try {
+      state.ports = await invoke("list_ports_cmd");
+      renderTopControls();
+      $("portResult").textContent = `找到 ${state.ports.length} 个串口`;
+    } catch (err) {
+      $("portResult").textContent = String(err);
+    }
   };
 
   $("prevPageBtn").onclick = () => invoke("nav_page", { direction: "prev" });
@@ -1060,10 +1093,17 @@ function wireEvents() {
   $("brightnessSlider").oninput = applyBrightnessPreviewFilter;
   $("applyBrightnessBtn").onclick = async () => {
     const v = Number($("brightnessSlider").value);
-    state.profile.brightness = v;
-    setDirty(true);
-    await invoke("set_brightness", { value: v });
-    setStatus(`已应用亮度：${v}%`);
+    try {
+      await invoke("set_brightness", { value: v });
+      state.profile.brightness = v;
+      const applied = JSON.parse(appliedProfile);
+      applied.brightness = v;
+      appliedProfile = JSON.stringify(applied);
+      refreshDraftState();
+      setStatus(state.status.running ? "亮度已设置" : "亮度将在下次上屏时生效");
+    } catch (err) {
+      setStatus(String(err), true);
+    }
   };
 
   document.querySelectorAll("#focusBar [data-focus]").forEach((btn) => {
@@ -1083,9 +1123,9 @@ function wireEvents() {
   $("testNotifyBtn").onclick = async () => {
     try {
       await invoke("send_test_notify");
-      setStatus("已发送测试通知到小屏（5s）");
+      $("diagAction").textContent = "测试通知已提交，显示 5 秒";
     } catch (err) {
-      setStatus(String(err), true);
+      $("diagAction").textContent = String(err);
     }
   };
   $("saveSettingsBtn").onclick = async () => {
@@ -1128,6 +1168,7 @@ function wireEvents() {
       e.preventDefault();
       $("saveProfileBtn").click();
     } else if (e.key === "Escape") {
+      connection.open = false;
       document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.add("hidden"));
     }
   });
@@ -1152,10 +1193,9 @@ async function init() {
   state.ports = data.ports;
   state.autostart = data.autostart;
   state.status = data.status;
-  state.apiPort = data.api_port;
   state.root = data.app_root;
   state.version = data.version;
-  state.build = data.build;
+  savedProfile = appliedProfile = JSON.stringify(state.profile);
   await restoreDraft();
 
   $("brightnessSlider").value = state.profile.brightness ?? 100;
@@ -1166,7 +1206,7 @@ async function init() {
   refreshThumbnails();
   tickPreview();
   pollStatus();
-  setStatus((state.dirty ? "已恢复草稿 · " : "已就绪 · ") + state.profileStem);
+  setStatus("就绪");
 }
 
 init();

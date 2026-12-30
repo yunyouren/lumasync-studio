@@ -19,9 +19,7 @@
       "name": "系统仪表盘",
       "program": "system_monitor",
       "duration": 8.0,
-      "settings": {
-        "network_refresh": 0.5
-      }
+      "settings": {}
     },
     {
       "id": "now_playing_1798596028624",

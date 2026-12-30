@@ -17,6 +17,7 @@ const profiles = { default: structuredClone(profile), spare: structuredClone(pro
 const port = { name:"COM5", is_lumasync: true };
 const status = { running:true, connected:true, port:port.name, firmware:"TEST", active_index:0,
     active_page_name:pages[0].name, effective_brightness:100, chunks:12 };
+window.device = status;
 const autostart = {enabled:true, matches_current:true, method:"registry"};
 const bootstrap = {
   version:"3.1.0", build:"1234567890", app_root:"test-root", profile, profile_stem:"default",
@@ -33,7 +34,14 @@ window.__TAURI__ = {
     calls.push([cmd,structuredClone(args)]);
     switch(cmd){
       case "get_bootstrap": return structuredClone(bootstrap);
-      case "get_live_status": return status;
+      case "get_live_status": return structuredClone(status);
+      case "stop_broadcast": status.running = status.connected = false; return;
+      case "start_broadcast": status.running = true; return;
+      case "list_ports_cmd": return [port];
+      case "rescan_plugins": return {schemas:bootstrap.schemas,external_count:0,errors:[]};
+      case "open_plugin_dir": case "send_test_notify": return;
+      case "push_poster_once": return "已发送演示海报";
+      case "push_page_once": return "已发送";
       case "get_autostart_status": return autostart;
       case "get_preview_frame":
         if(args.page.id === "card2") await new Promise(r => setTimeout(r,250));
@@ -124,6 +132,7 @@ def run():
         assert page.input_value(first) == "自动预览"
         click("#applyChangesBtn")
         assert count("update_profile_live") == 1
+        assert el("#applyChangesBtn").is_disabled() and el("#saveProfileBtn").is_enabled()
         js("void events['editor-quit-request']()")
         page.wait_for_selector("#choiceDialog[open]")
         capture("unsaved")
@@ -164,14 +173,76 @@ def run():
         capture("diagnostics")
         page.keyboard.press("Escape")
         assert count("get_diagnostics") == 2
+        # Controls must follow playback, including the reconnect window.
+        assert el("#pageNav").is_visible() and el("#pushOnceBtn").is_hidden()
+        assert el("#autostartBadge").is_hidden() and el("#clockOptions").is_hidden()
+        assert el("#saveProfileBtn").is_disabled() and el("#applyChangesBtn").is_disabled()
+        assert "custom_card" not in el(".workspace").inner_text()
+        click("#connChip")
+        click("#refreshPortsBtn")
+        assert "1" in el("#portResult").inner_text()
+        page.select_option("#portSelect", "")
+        page.wait_for_selector("#portSelect", state="hidden")
+        click("#toggleRunBtn")
+        page.wait_for_selector("#pushOnceBtn")
+        assert el("#pageNav").is_hidden()
+        click("#pushOnceBtn")
+        assert count("push_page_once") == 1
+        capture("idle")
+        click("#diagnoseBtn")
+        assert el("#testNotifyBtn").is_hidden()
+        click("#pushPosterBtn")
+        assert "演示海报" in el("#diagAction").inner_text()
+        page.keyboard.press("Escape")
+        click("#toggleRunBtn")
+        page.wait_for_selector("#pageNav")
+        assert "重连" in el("#connTitle").inner_text()
+        assert el("#pushOnceBtn").is_hidden()
+        js("device.connected = true")
+        page.wait_for_function("document.querySelector('#connTitle').textContent.includes('已连接')")
+        click("#diagnoseBtn")
+        assert el("#pushPosterBtn").is_hidden()
+        click("#testNotifyBtn")
+        assert count("send_test_notify") == 1
+        page.keyboard.press("Escape")
+        click("#openSettingsBtn")
+        assert el("#setLockAction").is_hidden() and el("#setNightStart").is_hidden()
+        click("label:has(#setLockDim)")
+        assert el("#setLockAction").is_visible() and el("#setLockBright").is_hidden()
+        page.select_option("#setLockAction", "dim")
+        assert el("#setLockBright").is_visible()
+        click("label:has(#setNightEnabled)")
+        assert el("#setNightStart").is_visible()
+        assert el("#setIdleBright").is_hidden()
+        page.fill("#setIdleMin", "3")
+        assert el("#setIdleBright").is_visible()
+        click("#rescanBtn")
+        click("#openPluginDirBtn")
+        assert count("open_plugin_dir") == count("rescan_plugins") == 1
+        capture("settings")
+        page.keyboard.press("Escape")
+        old = page.input_value(first)
+        page.fill(first, "临时改动")
+        assert el("#saveProfileBtn").is_enabled() and el("#applyChangesBtn").is_enabled()
+        page.fill(first, old)
+        assert el("#saveProfileBtn").is_disabled() and el("#applyChangesBtn").is_disabled()
         page.fill(first, "保存并退出")
         click("#exitBtn")
         click("#choiceAccept")
         page.wait_for_function("calls.some(([cmd])=>cmd==='quit_studio')")
         assert js("calls.filter(c=>c[0]==='profile_command').at(-1)[1].profile.pages[0].settings.title") == "保存并退出"
+        clock = browser.new_page(viewport={"width": 1120, "height": 700})
+        clock.on("pageerror", lambda e: errors.append(str(e)))
+        clock.add_init_script(MOCK + "pages[0].program = 'clock_weather'; autostart.matches_current = false;")
+        clock.goto((ROOT / "ui" / "index.html").as_uri())
+        clock.wait_for_selector("#clockOptions", timeout=4000)
+        assert "需检查" in clock.locator("#autostartBadge").inner_text()
+        clock.click('[data-font="flip"]')
+        clock.click('[data-index="1"]')
+        assert clock.locator("#clockOptions").is_hidden()
         assert not errors, errors
         browser.close()
-        print("PASS editor drafts, preview, thumbnail delta, stale replies, dialogs, profiles, exit and layout")
+        print("PASS editor drafts, preview, thumbnail delta, stale replies, dialogs, profiles, exit, layout, playback, diagnostics and contextual controls")
 
 
 if __name__ == "__main__":

@@ -551,7 +551,7 @@ fn push_poster_once(
     port: Option<String>,
 ) -> Result<String, String> {
     if state.broadcast.lock().unwrap().is_some() {
-        return Err("轮播中请先停止轮播，再恢复演示海报。".into());
+        return Err("轮播中请先停止轮播，再显示演示海报。".into());
     }
     let poster_path = app_root().join("demo_poster.png");
     let img = image::open(&poster_path)
@@ -565,7 +565,7 @@ fn push_poster_once(
     screen.set_brightness(brightness.min(100))?;
     screen.clear()?;
     screen.push_rgb888(&rgb)?;
-    Ok(format!("已恢复演示海报 ({} · {fw})", screen.port_name))
+    Ok(format!("已发送演示海报 ({} · {fw})", screen.port_name))
 }
 
 #[tauri::command]
@@ -607,7 +607,7 @@ fn send_test_notify(state: tauri::State<'_, AppState>) -> Result<(), String> {
         });
         Ok(())
     } else {
-        Err("请先点击「开始轮播到小屏」后再测试通知插播。".into())
+        Err("请先点击「开始轮播」后再测试通知插播。".into())
     }
 }
 
