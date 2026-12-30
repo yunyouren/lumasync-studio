@@ -21,10 +21,7 @@ pub enum BroadcastCmd {
     PrevPage,
     SelectPage(usize),
     SetLock(bool),
-    ProgramAction {
-        page_id: String,
-        action: String,
-    },
+    Refresh,
     Notify {
         title: String,
         body: String,
@@ -190,11 +187,7 @@ impl Playback {
                 self.locked = value;
                 self.started = Instant::now();
             }
-            BroadcastCmd::ProgramAction { page_id, action } => {
-                if let Some(pg) = self.profile.pages.iter().find(|p| p.id == page_id) {
-                    ctx.focus_action(pg, &action);
-                }
-            }
+            BroadcastCmd::Refresh => {}
             BroadcastCmd::Notify {
                 title,
                 body,

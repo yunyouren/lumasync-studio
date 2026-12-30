@@ -408,6 +408,12 @@ pub struct FramePlan {
     photo: Option<gallery::Sample>,
 }
 
+impl FramePlan {
+    pub fn photo_version(&self) -> Option<u64> {
+        self.photo.as_ref().map(|s| s.key.0)
+    }
+}
+
 fn next_tick(now: NaiveDateTime, seconds: bool) -> Duration {
     let remaining = if seconds { 1 } else { 60 - now.second() };
     Duration::from_secs(remaining as u64).saturating_sub(Duration::from_nanos(now.nanosecond() as u64))

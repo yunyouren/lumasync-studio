@@ -26,7 +26,7 @@
           <span class="group-label">方案</span>
           <select id="profileSelect" class="select-input"></select>
           <button id="saveProfileBtn" class="btn btn-ghost" title="保存方案 (Ctrl+S)">保存</button>
-          <button id="saveAsBtn" class="btn btn-ghost">另存</button>
+          <button id="saveAsBtn" class="btn btn-ghost" title="另存副本、重命名或删除方案">管理</button>
         </div>
 
         <button id="rescanBtn" class="btn btn-ghost" title="重新扫描 my_plugins/ 外部插件">↻ 重扫插件</button>
@@ -188,6 +188,7 @@
         <div id="inspectorForm" class="inspector-form"></div>
 
         <div class="inspector-foot">
+          <p id="editHint">编辑时自动预览，应用后更新小屏</p>
           <button id="applyChangesBtn" class="btn btn-cyan btn-block">✓ 应用更改并热更新</button>
         </div>
       </aside>
@@ -313,6 +314,48 @@
       </div>
     </div>
   </div>
+
+  <dialog class="modal modal-sm studio-dialog" id="profileDialog" aria-labelledby="profileTitle">
+    <form id="profileForm">
+      <div class="modal-head">
+        <div>
+          <h3 id="profileTitle">管理方案</h3>
+          <p id="profileCurrent"></p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-icon" aria-label="关闭" data-dismiss>✕</button>
+      </div>
+      <div class="dialog-body">
+        <div id="profileActions" role="group" aria-label="方案操作">
+          <button type="button" class="btn" data-action="copy">另存副本</button>
+          <button type="button" class="btn" data-action="rename">重命名</button>
+          <button type="button" class="btn" data-action="delete">删除方案</button>
+        </div>
+        <label class="field" id="profileNameField">
+          <span>新方案名称</span>
+          <input id="profileName" autocomplete="off" class="text-input" maxlength="160" required />
+        </label>
+        <p id="profileHint"></p>
+        <p class="err-box hidden" role="alert" id="profileError"></p>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn btn-ghost" data-dismiss>取消</button>
+        <button type="submit" id="profileSubmit" class="btn btn-cyan">创建副本</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="modal modal-sm studio-dialog" id="choiceDialog" aria-labelledby="choiceTitle" aria-describedby="choiceText">
+    <form method="dialog">
+      <div class="modal-head"><h3 id="choiceTitle"></h3></div>
+      <div class="dialog-body"><p id="choiceText"></p></div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" value="cancel" autofocus>取消</button>
+        <div class="spacer"></div>
+        <button class="btn btn-subtle" id="choiceDiscard" value="discard">不保存</button>
+        <button class="btn btn-cyan" id="choiceAccept" value="accept">保存</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="app.js"></script>
 </body>

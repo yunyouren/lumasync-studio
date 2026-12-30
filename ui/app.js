@@ -13,6 +13,8 @@ const state = {
   apiPort: null,
   selectedIdx: 0,
   dirty: false,
+  unapplied: false,
+  pluginRevision: 0,
   catalogSelected: null,
   previewTimer: null,
   statusTimer: null,
@@ -28,9 +30,196 @@ function setStatus(msg, isError = false) {
   el.classList.toggle("err", !!isError);
 }
 
-function setDirty(flag) {
+const draftKey = "lumasync.editorDraft.v1";
+let editTimer;
+let profileBusy = false;
+
+function setDirty(flag, unapplied = state.unapplied) {
+  const changed = state.dirty !== flag;
   state.dirty = flag;
+  state.unapplied = flag && unapplied;
   $("dirtyBadge").classList.toggle("hidden", !flag);
+  $("dirtyBadge").textContent = state.unapplied ? "● 草稿未应用" : "● 未保存更改";
+  $("editHint").classList.toggle("draft", state.unapplied);
+  $("editHint").textContent = state.unapplied ? "仅预览草稿 · 应用后更新小屏" :
+    flag ? "已应用 · 保存方案后下次启动仍生效" : "编辑时自动预览，应用后更新小屏";
+  if (changed) invoke("set_editor_dirty", { dirty: flag }).catch((err) => setStatus(String(err), true));
+  if (!flag) clearTimeout(editTimer);
+  try {
+    if (flag) {
+      localStorage.setItem(draftKey, JSON.stringify({
+        root: state.root, stem: state.profileStem, profile: state.profile, index: state.selectedIdx,
+      }));
+    } else localStorage.removeItem(draftKey);
+  } catch (_) {
+    if (flag) setStatus("本机暂存不可用，请在退出前保存方案", true);
+  }
+}
+
+function captureEdit(event) {
+  if (!currentPage() || profileBusy) return;
+  collectInspectorIntoCurrent();
+  setDirty(true, true);
+  clearTimeout(editTimer);
+  clearTimeout(state.previewTimer);
+  ++previewRequest;
+  if (event?.isComposing) return;
+  editTimer = setTimeout(() => {
+    renderPlaylist();
+    refreshThumbnails();
+    tickPreview();
+  }, 300);
+}
+
+async function liveStructure(message) {
+  renderPlaylist();
+  renderInspector();
+  refreshThumbnails();
+  tickPreview();
+  if (state.unapplied) {
+    setStatus(message + " · 点击应用或保存后更新小屏");
+    return;
+  }
+  try {
+    await invoke("update_profile_live", { profile: state.profile });
+    setStatus(message);
+  } catch (err) {
+    setDirty(true, true);
+    setStatus("更新小屏失败，草稿已保留 · " + (err?.message || err), true);
+  }
+}
+
+function choose(title, message, accept, discard = "", danger = false) {
+  const dialog = $("choiceDialog");
+  if (dialog.open) return Promise.resolve("cancel");
+  $("choiceTitle").textContent = title;
+  $("choiceText").textContent = message;
+  $("choiceDiscard").textContent = discard;
+  $("choiceDiscard").classList.toggle("hidden", !discard);
+  $("choiceAccept").textContent = accept;
+  $("choiceAccept").className = "btn " + (danger ? "btn-danger" : "btn-cyan");
+  dialog.returnValue = "cancel";
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue || "cancel"), { once: true });
+    dialog.showModal();
+  });
+}
+
+async function restoreDraft() {
+  let draft;
+  try { draft = JSON.parse(localStorage.getItem(draftKey)); } catch (_) { return; }
+  if (!draft || draft.root !== state.root || draft.stem !== state.profileStem ||
+      !Array.isArray(draft.profile?.pages)) return;
+  const answer = await choose("恢复上次编辑？", "方案「" + draft.stem +
+    "」有未保存的内容。恢复后只在编辑器预览。", "恢复草稿", "放弃草稿");
+  if (answer === "accept") {
+    state.profile = draft.profile;
+    state.selectedIdx = Math.max(0, Math.min(draft.index || 0, state.profile.pages.length - 1));
+    setDirty(true, true);
+  } else if (answer === "discard") setDirty(false);
+}
+
+async function profileCommand(action, target = "") {
+  if (profileBusy) return false;
+  profileBusy = true;
+  const shell = document.querySelector(".app-shell");
+  shell.inert = true;
+  $("profileSubmit").disabled = true;
+  try {
+    const data = await invoke("profile_command", {
+      current: state.profileStem, action, target,
+      profile: action === "save" || action === "copy" ? state.profile : null,
+    });
+    state.profile = data.profile;
+    state.profiles = data.profiles;
+    state.profileStem = state.settings.last_profile = data.profile_stem;
+    if (action === "load" || action === "delete") state.selectedIdx = 0;
+    state.selectedIdx = Math.max(0, Math.min(state.selectedIdx, state.profile.pages.length - 1));
+    $("brightnessSlider").value = state.profile.brightness;
+    applyBrightnessPreviewFilter();
+    setDirty(false);
+    renderTopControls();
+    renderPlaylist();
+    renderInspector();
+    refreshThumbnails();
+    tickPreview();
+    const label = { load: "已切换方案", save: "已保存并应用", copy: "已另存副本并切换", rename: "已重命名", delete: "已移入回收目录，当前方案" };
+    setStatus(label[action] + " · " + state.profileStem);
+    return true;
+  } catch (err) {
+    const problem = err?.message || String(err);
+    if ($("profileDialog").open) {
+      $("profileError").textContent = problem;
+      $("profileError").classList.remove("hidden");
+    } else setStatus("方案操作失败 · " + problem, true);
+    return false;
+  } finally {
+    profileBusy = false;
+    shell.inert = false;
+    $("profileSubmit").disabled = false;
+    $("profileSelect").value = state.profileStem;
+  }
+}
+
+async function resolveDraft(verb) {
+  if (!state.dirty) return true;
+  const action = await choose("保存当前方案？", "方案「" + state.profileStem +
+    "」有未保存的修改。放弃后将丢失这些修改。", "保存并" + verb, "不保存");
+  return action === "discard" || (action === "accept" && await profileCommand("save"));
+}
+
+function profileMode(mode) {
+  const del = mode === "delete";
+  const copy = mode === "copy";
+  const last = state.profiles.length <= 1;
+  $("profileForm").dataset.mode = mode;
+  $("profileActions").querySelectorAll("[data-action]").forEach((b) => {
+    b.setAttribute("aria-pressed", String(b.dataset.action === mode));
+  });
+  $("profileError").classList.add("hidden");
+  $("profileNameField").classList.toggle("hidden", del);
+  $("profileName").disabled = del;
+  $("profileName").value = copy ? state.profileStem.slice(0, 157) + "_副本" : state.profileStem;
+  $("profileHint").textContent = copy ? "复制当前内容和草稿，切换到新方案。原文件保持不变。" :
+    del ? (last ? "至少需要保留一个方案。" : "此方案将移入 profiles/.trash，并切换到另一个可用方案。") :
+    "名称会同步更新为文件名，无需输入 .json。";
+  $("profileSubmit").textContent = copy ? "创建并切换" : del ? "删除方案" : "确认重命名";
+  $("profileSubmit").disabled = del && last;
+  $("profileSubmit").className = "btn " + (del ? "btn-danger" : "btn-cyan");
+  if (!del) {
+    $("profileName").focus();
+    $("profileName").select();
+  }
+}
+
+function wireProfiles() {
+  $("saveProfileBtn").onclick = () => profileCommand("save");
+  $("profileSelect").onchange = async (event) => {
+    const target = event.target.value;
+    event.target.value = state.profileStem;
+    if (target !== state.profileStem && await resolveDraft("切换")) await profileCommand("load", target);
+  };
+  $("saveAsBtn").onclick = () => {
+    $("profileCurrent").textContent = "当前方案 · " + state.profileStem;
+    $("profileDialog").showModal();
+    profileMode("copy");
+  };
+  document.querySelectorAll("#profileActions [data-action]").forEach((b) => {
+    b.onclick = () => profileMode(b.dataset.action);
+  });
+  $("profileForm").onsubmit = async (event) => {
+    event.preventDefault();
+    const mode = event.currentTarget.dataset.mode;
+    const name = $("profileName").value.trim();
+    if (mode === "delete") {
+      if (await choose("删除方案？", "确认移除「" + state.profileStem + "」？" +
+        (state.dirty ? "未保存的草稿也会丢失。" : ""), "移入回收目录", "", true) !== "accept") return;
+    } else if (mode === "rename" && !(await resolveDraft("重命名"))) return;
+    if (await profileCommand(mode, name)) $("profileDialog").close();
+  };
+  document.querySelectorAll("[data-dismiss]").forEach((b) => {
+    b.onclick = () => b.closest("dialog").close();
+  });
 }
 
 async function persistSetting(key, value) {
@@ -220,6 +409,7 @@ function renderPlaylist() {
 }
 
 function selectPage(index) {
+  clearTimeout(editTimer);
   state.selectedIdx = index;
   renderPlaylist();
   $("playlistContainer").querySelector(`[data-index="${index}"]`)?.focus();
@@ -234,16 +424,8 @@ async function movePage(from, to) {
   state.profile.pages.splice(to, 0, moved);
   state.selectedIdx = to;
   setDirty(true);
-  renderPlaylist();
-  renderInspector();
-  refreshThumbnails();
+  await liveStructure("已调整播放顺序");
   $("playlistContainer").querySelector(`[data-index="${to}"]`)?.focus();
-  try {
-    await invoke("update_profile_live", { profile: state.profile });
-    setStatus("已调整播放顺序");
-  } catch (err) {
-    setStatus(`顺序已调整，但热更新失败：${err?.message || err}`, true);
-  }
 }
 
 function escapeHtml(s) {
@@ -335,14 +517,20 @@ function renderInspector() {
       bf.textContent = "文件";
       bf.onclick = async () => {
         const picked = await invoke("pick_file", { title: f.label });
-        if (picked) txt.value = picked;
+        if (picked && txt.isConnected) {
+          txt.value = picked;
+          captureEdit();
+        }
       };
       const bd = document.createElement("button");
       bd.className = "btn btn-subtle";
       bd.textContent = "目录";
       bd.onclick = async () => {
         const picked = await invoke("pick_folder", { title: f.label });
-        if (picked) txt.value = picked;
+        if (picked && txt.isConnected) {
+          txt.value = picked;
+          captureEdit();
+        }
       };
       row.append(txt, bf, bd);
       fieldEl.appendChild(row);
@@ -384,12 +572,20 @@ function collectInspectorIntoCurrent() {
 
 async function applyChanges() {
   collectInspectorIntoCurrent();
-  setDirty(true);
-  renderPlaylist();
-  refreshThumbnails();
-  await invoke("update_profile_live", { profile: state.profile });
-  tickPreview();
-  setStatus(state.status.running ? "已应用并热更新到小屏轮播" : "已应用更改并刷新预览");
+  clearTimeout(editTimer);
+  try {
+    const sent = JSON.stringify(state.profile);
+    await invoke("update_profile_live", { profile: state.profile });
+    if (sent !== JSON.stringify(state.profile)) return;
+    setDirty(true, false);
+    renderPlaylist();
+    refreshThumbnails();
+    tickPreview();
+    setStatus(state.status.running ? "已应用到轮播 · 保存方案后下次启动仍生效" : "已应用 · 启动轮播后生效");
+  } catch (err) {
+    setDirty(true, true);
+    setStatus("应用失败 · " + (err?.message || err), true);
+  }
 }
 
 function applyBrightnessPreviewFilter() {
@@ -401,15 +597,52 @@ function applyBrightnessPreviewFilter() {
   $("ambientGlow").style.opacity = String((0.03 + 0.16 * (v / 100)).toFixed(2));
 }
 
+const thumbnails = new Map();
+const albumVersions = new Map();
+
+function thumbnailKey(pg) {
+  const { theme, wallpaper_path, clock_font } = state.settings;
+  return JSON.stringify([pg.program, pg.settings, theme,
+    theme === "wallpaper" && wallpaper_path, pg.program === "clock_weather" && clock_font,
+    pg.program === "gallery" && albumVersions.get(pg.id), schemaFor(pg.program)?.source?.startsWith("外部") && state.pluginRevision]);
+}
+
 async function refreshThumbnails() {
-  if (!state.profile.pages.length) return;
+  const pages = state.profile.pages;
+  const ids = new Set(pages.map((pg) => pg.id));
+  for (const id of thumbnails.keys()) {
+    if (!ids.has(id)) { thumbnails.delete(id); albumVersions.delete(id); }
+  }
+  const pending = [];
+  pages.forEach((pg, i) => {
+    const key = thumbnailKey(pg);
+    const old = thumbnails.get(pg.id);
+    if (old?.key === key) {
+      if (old.url && $("thumb-" + i)) $("thumb-" + i).src = old.url;
+      return;
+    }
+    const item = { id: pg.id, key };
+    thumbnails.set(pg.id, item);
+    pending.push({ item, page: pg });
+  });
+  if (!pending.length) return;
   try {
-    const thumbs = await invoke("get_page_thumbnails", { pages: state.profile.pages });
-    thumbs.forEach((url, i) => {
-      const img = $(`thumb-${i}`);
-      if (img) img.src = url;
+    const urls = await invoke("get_page_thumbnails", { pages: pending.map(({ page }) => page) });
+    pending.forEach(({ item }, i) => {
+      if (thumbnails.get(item.id) !== item) return;
+      const index = state.profile.pages.findIndex((p) => p.id === item.id);
+      if (index < 0 || thumbnailKey(state.profile.pages[index]) !== item.key || !urls[i]) {
+        thumbnails.delete(item.id);
+        return;
+      }
+      item.url = urls[i];
+      if ($("thumb-" + index)) $("thumb-" + index).src = item.url;
     });
-  } catch (_) {}
+  } catch (_) {
+    for (const { item } of pending) {
+      if (thumbnails.get(item.id) === item) thumbnails.delete(item.id);
+    }
+  }
 }
 
 let previewRevision = null;
@@ -425,12 +658,21 @@ async function tickPreview() {
   clearTimeout(state.previewTimer);
   if (document.hidden) return;
   const pg = currentPage();
-  if (!pg) return;
+  if (!pg) {
+    $("previewImg").removeAttribute("src");
+    return;
+  }
   try {
     const res = await invoke("get_preview_frame", { page: pg, revision: previewRevision });
     if (request !== previewRequest) return;
     if (res.data_url) $("previewImg").src = res.data_url;
     previewRevision = res.revision;
+    if (pg.program === "gallery" && res.photo_version != null) {
+      const last = albumVersions.get(pg.id);
+      albumVersions.set(pg.id, res.photo_version);
+      if (last == null && thumbnails.has(pg.id)) thumbnails.get(pg.id).key = thumbnailKey(pg);
+      else if (last !== res.photo_version) refreshThumbnails();
+    }
     $("ambientGlow").style.background = res.accent;
     $("previewMeta").textContent = `${pg.program} · 428×140 (2× 渲染)`;
     state.previewTimer = setTimeout(tickPreview, Math.max(1, Math.min(res.refresh_ms, 60000)));
@@ -549,12 +791,7 @@ async function confirmAddProgram() {
   state.selectedIdx = state.profile.pages.length - 1;
   $("addModal").classList.add("hidden");
   setDirty(true);
-  renderPlaylist();
-  renderInspector();
-  refreshThumbnails();
-  tickPreview();
-  await invoke("update_profile_live", { profile: state.profile });
-  setStatus(`已添加内容程序：${s.name}`);
+  await liveStructure(`已添加内容程序 · ${s.name}`);
 }
 
 function openSettingsModal() {
@@ -605,18 +842,19 @@ async function handleAutostartToggle() {
 }
 
 async function requestQuit() {
-  const message = state.status.running
-    ? "退出将停止小屏轮播并释放串口。未保存的修改会丢失。确定退出？"
-    : "未保存的修改会丢失。确定退出程序？";
-  if (!window.confirm(message)) return;
+  if (profileBusy) return;
+  if (state.dirty) {
+    if (!(await resolveDraft("退出"))) return;
+  } else if (await choose("退出程序？", state.status.running ?
+    "轮播会停止，串口将释放。小屏保留最后一帧。" : "将关闭编辑器和托盘菜单。", "退出程序", "", true) !== "accept") return;
 
-  const buttons = [$("exitBtn"), $("quitStudioBtn")];
-  for (const button of buttons) button.disabled = true;
+  const dirty = state.dirty;
   try {
+    if (dirty) setDirty(false);
     await invoke("quit_studio");
   } catch (err) {
-    for (const button of buttons) button.disabled = false;
-    window.alert(`退出失败：${err?.message || err}`);
+    if (dirty) setDirty(true, true);
+    setStatus("退出失败 · " + (err?.message || err), true);
   }
 }
 
@@ -627,66 +865,19 @@ function wireEvents() {
     btn.onclick = () => $(btn.dataset.close).classList.add("hidden");
   });
 
-  $("profileSelect").onchange = async (e) => {
-    const stem = e.target.value;
-    if (state.dirty && !window.confirm("当前方案有未保存更改，确定切换吗？")) {
-      e.target.value = state.profileStem;
-      return;
-    }
-    try {
-      state.profile = await invoke("load_profile_cmd", { stem });
-      state.profileStem = stem;
-      state.selectedIdx = 0;
-      $("brightnessSlider").value = state.profile.brightness;
-      applyBrightnessPreviewFilter();
-      setDirty(false);
-      renderPlaylist();
-      renderInspector();
-      refreshThumbnails();
-      tickPreview();
-      setStatus(`已切换方案：${stem}`);
-    } catch (err) {
-      e.target.value = state.profileStem;
-      setStatus(`切换方案失败：${err}`, true);
-    }
-  };
-
-  $("saveProfileBtn").onclick = async () => {
-    collectInspectorIntoCurrent();
-    try {
-      state.profiles = await invoke("save_profile_cmd", {
-        stem: state.profileStem,
-        profile: state.profile,
-      });
-      setDirty(false);
-      renderTopControls();
-      setStatus(`已保存方案：${state.profileStem}.json`);
-    } catch (err) {
-      setStatus(`保存失败：${err}`, true);
-    }
-  };
-
-  $("saveAsBtn").onclick = async () => {
-    const name = window.prompt("输入新方案文件名（无需 .json）：", state.profileStem + "_copy");
-    if (!name || !name.trim()) return;
-    collectInspectorIntoCurrent();
-    const stem = name.trim();
-    state.profile.name = stem;
-    try {
-      state.profiles = await invoke("save_profile_cmd", { stem, profile: state.profile });
-      state.profileStem = stem;
-      setDirty(false);
-      renderTopControls();
-      setStatus(`已另存为：${stem}.json`);
-    } catch (err) {
-      setStatus(`另存失败：${err}`, true);
-    }
-  };
+  wireProfiles();
+  const inspector = document.querySelector(".inspector");
+  inspector.addEventListener("input", captureEdit);
+  inspector.addEventListener("compositionend", captureEdit);
+  window.__TAURI__.event?.listen("editor-quit-request", requestQuit);
 
   $("rescanBtn").onclick = async () => {
     const res = await invoke("rescan_plugins");
     state.schemas = res.schemas;
+    state.pluginRevision++;
     renderStatsBar();
+    refreshThumbnails();
+    tickPreview();
     renderInspector();
     if (res.errors && res.errors.length) {
       setStatus(`已重扫插件（外部 ${res.external_count} 个，错误 ${res.errors.length} 个）`, true);
@@ -742,15 +933,12 @@ function wireEvents() {
       setStatus("至少需要保留一个页面", true);
       return;
     }
+    if (await choose("删除页面？", "将从播放列表移除「" + currentPage().name + "」。",
+      "删除页面", "", true) !== "accept") return;
     state.profile.pages.splice(state.selectedIdx, 1);
     state.selectedIdx = Math.min(state.selectedIdx, state.profile.pages.length - 1);
     setDirty(true);
-    renderPlaylist();
-    renderInspector();
-    refreshThumbnails();
-    tickPreview();
-    await invoke("update_profile_live", { profile: state.profile });
-    setStatus("已删除页面");
+    await liveStructure("已删除页面");
   };
 
   $("applyChangesBtn").onclick = applyChanges;
@@ -760,8 +948,14 @@ function wireEvents() {
       await invoke("stop_broadcast");
       setStatus("正在停止轮播…");
     } else {
-      collectInspectorIntoCurrent();
-      await invoke("update_profile_live", { profile: state.profile });
+      if (state.unapplied) {
+        const choice = await choose("将草稿应用到轮播？", "选择小屏要播放的内容。", "应用并启动", "使用上次已应用内容");
+        if (choice === "cancel") return;
+        if (choice === "accept") {
+          await applyChanges();
+          if (state.unapplied) return;
+        }
+      }
       await invoke("start_broadcast", { port: state.settings.port || null });
       setStatus("正在启动轮播…");
     }
@@ -879,6 +1073,7 @@ function wireEvents() {
   };
 
   window.addEventListener("keydown", (e) => {
+    if (document.querySelector("dialog[open]") || e.isComposing || profileBusy) return;
     if (e.ctrlKey && e.key.toLowerCase() === "s") {
       e.preventDefault();
       $("saveProfileBtn").click();
@@ -908,6 +1103,10 @@ async function init() {
   state.autostart = data.autostart;
   state.status = data.status;
   state.apiPort = data.api_port;
+  state.root = data.app_root;
+  state.version = data.version;
+  state.build = data.build;
+  await restoreDraft();
 
   $("brightnessSlider").value = state.profile.brightness ?? 100;
   applyBrightnessPreviewFilter();
@@ -917,7 +1116,7 @@ async function init() {
   refreshThumbnails();
   tickPreview();
   pollStatus();
-  setStatus(`已就绪 · 当前方案 ${state.profileStem}`);
+  setStatus((state.dirty ? "已恢复草稿 · " : "已就绪 · ") + state.profileStem);
 }
 
 init();

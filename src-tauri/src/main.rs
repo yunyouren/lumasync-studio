@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use tauri::image::Image as TauriImage;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use theme::{theme_catalog, ScreenTheme, ThemeMeta};
 
 #[derive(Default)]
@@ -44,6 +44,7 @@ struct PreviewCache {
 
 struct AppState {
     playback_changed: Arc<dyn Fn(bool, bool) + Send + Sync>,
+    editor_dirty: AtomicBool,
     editor_asleep: AtomicBool,
     preview: Mutex<PreviewCache>,
     settings: Arc<Mutex<AppSettings>>,
@@ -250,6 +251,7 @@ struct PreviewPayload {
     revision: u32,
     accent: String,
     refresh_ms: u64,
+    photo_version: Option<u64>,
 }
 
 #[cfg(windows)]
@@ -343,6 +345,24 @@ fn tray_ready(app: &AppHandle) -> bool {
 }
 
 #[tauri::command]
+fn set_editor_dirty(state: tauri::State<'_, AppState>, dirty: bool) {
+    state.editor_dirty.store(dirty, Ordering::SeqCst);
+}
+
+fn request_user_quit(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.editor_dirty.load(Ordering::SeqCst) {
+        if show_or_create_main_window(app).is_ok() {
+            if let Err(e) = app.emit("editor-quit-request", ()) {
+                log_startup_error(&format!("未能显示草稿保存提示：{e}"));
+            }
+        }
+        return;
+    }
+    quit_studio(app.clone());
+}
+
+#[tauri::command]
 fn quit_studio(app: AppHandle) {
     let st = app.state::<AppState>();
     if st.quit_requested.swap(true, Ordering::SeqCst) { return; }
@@ -354,6 +374,9 @@ fn quit_studio(app: AppHandle) {
 
 fn show_or_create_main_window(app: &AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
+        if app.state::<AppState>().editor_asleep.swap(false, Ordering::SeqCst) {
+            set_editor_sleep(&win, false);
+        }
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
@@ -418,6 +441,7 @@ fn get_preview_frame(state: tauri::State<'_, AppState>, page: ProfilePage, revis
     let theme = state.current_theme();
     let mut cache = state.preview.lock().unwrap();
     let plan = state.ctx.prepare(&page, &theme);
+    let photo_version = plan.photo_version();
     let synced = revision == Some(cache.revision) && !cache.pixels.is_empty();
     let mut data_url = None;
     if !synced || plan.key.is_none() || cache.key != plan.key {
@@ -437,6 +461,7 @@ fn get_preview_frame(state: tauri::State<'_, AppState>, page: ProfilePage, revis
         revision: cache.revision,
         accent,
         refresh_ms,
+        photo_version,
     }
 }
 
@@ -458,39 +483,24 @@ fn get_live_status(state: tauri::State<'_, AppState>) -> BroadcastStatus {
 }
 
 #[tauri::command]
-fn load_profile_cmd(state: tauri::State<'_, AppState>, stem: String) -> Result<Profile, String> {
-    let p = Profile::load(&stem)?;
-    *state.profile.lock().unwrap() = p.clone();
-    *state.profile_stem.lock().unwrap() = stem.clone();
-    {
-        let mut s = state.settings.lock().unwrap();
-        s.last_profile = stem;
-        let _ = s.save_to(&settings_path());
-    }
-    if let Some(ref h) = *state.broadcast.lock().unwrap() {
-        h.send(BroadcastCmd::UpdateProfile(p.clone()));
-    }
-    Ok(p)
-}
-
-#[tauri::command]
-fn save_profile_cmd(
+fn profile_command(
     state: tauri::State<'_, AppState>,
-    stem: String,
-    profile: Profile,
-) -> Result<Vec<String>, String> {
-    let clean = profile.save(&stem)?;
-    *state.profile.lock().unwrap() = clean.clone();
-    *state.profile_stem.lock().unwrap() = stem.clone();
-    {
-        let mut s = state.settings.lock().unwrap();
-        s.last_profile = stem;
-        let _ = s.save_to(&settings_path());
-    }
+    current: String,
+    action: settings::ProfileAction,
+    target: String,
+    profile: Option<Profile>,
+) -> Result<settings::Selection, String> {
+    let mut stem = state.profile_stem.lock().unwrap();
+    if *stem != current { return Err("当前方案已变化，请重新打开编辑器".into()); }
+    let selected = settings::change_profile(
+        &app_root(), &mut state.settings.lock().unwrap(), &current, action, &target, profile,
+    )?;
+    *stem = selected.profile_stem.clone();
+    *state.profile.lock().unwrap() = selected.profile.clone();
     if let Some(ref h) = *state.broadcast.lock().unwrap() {
-        h.send(BroadcastCmd::UpdateProfile(clean));
+        h.send(BroadcastCmd::UpdateProfile(selected.profile.clone()));
     }
-    Ok(list_profile_stems())
+    Ok(selected)
 }
 
 #[tauri::command]
@@ -592,10 +602,8 @@ fn set_page_lock(state: tauri::State<'_, AppState>, locked: bool) {
 fn focus_action(state: tauri::State<'_, AppState>, page: ProfilePage, action: String) {
     state.ctx.focus_action(&page, &action);
     if let Some(ref h) = *state.broadcast.lock().unwrap() {
-        h.send(BroadcastCmd::ProgramAction {
-            page_id: page.id,
-            action,
-        });
+        // The editor and broadcaster share the same focus state.
+        h.send(BroadcastCmd::Refresh);
     }
 }
 
@@ -637,6 +645,8 @@ fn save_app_settings_cmd(
     settings: AppSettings,
 ) -> Result<Value, String> {
     let old = state.current_settings();
+    let mut settings = settings;
+    settings.last_profile = state.profile_stem.lock().unwrap().clone();
     let saved = settings.save_to(&settings_path())?;
     let autostart_update_error = if old.start_minimized != saved.start_minimized
         || old.autostart_broadcast != saved.autostart_broadcast
@@ -883,11 +893,18 @@ fn main() {
         .find(|w| w[0] == "--profile")
         .map(|w| w[1].clone());
 
-    let loaded_settings = AppSettings::load_from(&settings_path());
-    let initial_stem = profile_arg.unwrap_or_else(|| loaded_settings.last_profile.clone());
-    let initial_profile = Profile::load(&initial_stem)
-        .or_else(|_| Profile::load("default"))
-        .unwrap_or_default();
+    let mut loaded_settings = AppSettings::load_from(&settings_path());
+    let requested = profile_arg.unwrap_or_else(|| loaded_settings.last_profile.clone());
+    let (initial_stem, initial_profile) = match Profile::load(&requested) {
+        Ok(p) => (requested, p),
+        Err(e) => {
+            log_startup_error(&format!("读取上次方案失败，已尝试使用其他可用方案：{e}"));
+            list_profile_stems().into_iter()
+                .find_map(|stem| Profile::load(&stem).ok().map(|p| (stem, p)))
+                .unwrap_or_else(|| ("default".into(), Profile::default()))
+        }
+    };
+    loaded_settings.last_profile = initial_stem.clone();
 
     let ctx = RenderContext::new(loaded_settings.clock_font.clone());
     let broadcast_status = Arc::new(Mutex::new(BroadcastStatus {
@@ -898,7 +915,8 @@ fn main() {
 
     let app_state = AppState {
         playback_changed: Arc::new(|_, _| {}),
-                editor_asleep: AtomicBool::new(false),
+        editor_dirty: AtomicBool::new(false),
+        editor_asleep: AtomicBool::new(false),
         preview: Mutex::default(),
         settings: Arc::new(Mutex::new(loaded_settings)),
         profile: Arc::new(Mutex::new(initial_profile)),
@@ -918,12 +936,12 @@ fn main() {
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             quit_studio,
+            set_editor_dirty,
             get_bootstrap,
             get_preview_frame,
             get_page_thumbnails,
             get_live_status,
-            load_profile_cmd,
-            save_profile_cmd,
+            profile_command,
             update_profile_live,
             start_broadcast,
             stop_broadcast,
@@ -1024,7 +1042,7 @@ fn main() {
                                 h.send(BroadcastCmd::SetBrightness(v));
                             }
                         }
-                        "quit" => quit_studio(app.clone()),
+                        "quit" => request_user_quit(app),
                         _ => {}
                     }
                 })
@@ -1055,18 +1073,27 @@ fn main() {
                 let st = window.app_handle().state::<AppState>();
                 let min_to_tray = st.current_settings().minimize_to_tray;
                 if min_to_tray && !st.quit_requested.load(Ordering::SeqCst) {
-                    // Destroy WebView2 completely so background footprint drops to ~10-15 MB pure Rust!
+                    // Retain a dirty editor while suspended. Release clean WebViews completely.
                     api.prevent_close();
                     if tray_ready(window.app_handle()) {
-                        st.editor_asleep.store(false, Ordering::SeqCst);
-                        let _ = window.destroy();
-                        *st.preview.lock().unwrap() = PreviewCache::default();
+                        if st.editor_dirty.load(Ordering::SeqCst) {
+                            if let Some(win) = window.app_handle().get_webview_window("main") {
+                                st.editor_asleep.store(true, Ordering::SeqCst);
+                                set_editor_sleep(&win, true);
+                                let _ = win.hide();
+                            }
+                        } else {
+                            st.editor_asleep.store(false, Ordering::SeqCst);
+                            let _ = window.destroy();
+                            *st.preview.lock().unwrap() = PreviewCache::default();
+                        }
                     } else {
                         log_startup_error("托盘图标不可用，已改为最小化到任务栏");
                         let _ = window.minimize();
                     }
-                } else {
-                    st.quit_requested.store(true, Ordering::SeqCst);
+                } else if !st.quit_requested.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    request_user_quit(window.app_handle());
                 }
             }
         })

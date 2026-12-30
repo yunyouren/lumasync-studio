@@ -717,3 +717,47 @@ input:checked + .pill-switch::after { transform: translateX(12px); background: #
   .nav-row { justify-content: flex-start; }
   .range-slider { width: 120px; }
 }
+
+#editHint { margin-bottom: 8px; font-size: 11px; line-height: 1.4; color: var(--text-2); }
+#editHint.draft { color: var(--cyan); }
+.studio-dialog { margin: auto; color: var(--text); }
+.studio-dialog:not([open]) { display: none; }
+.studio-dialog::backdrop { background: rgba(4, 6, 10, .76); backdrop-filter: blur(5px); }
+.studio-dialog form { display: flex; flex-direction: column; min-height: 0; }
+.dialog-body {
+  display: grid;
+  gap: 16px;
+  padding: 20px;
+  min-height: 0;
+  overflow: auto;
+  color: var(--text-2);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.studio-dialog .modal-head > div { min-width: 0; }
+#profileCurrent { margin-top: 5px; color: var(--text-2); overflow-wrap: anywhere; }
+#profileActions { display: flex; gap: 4px; background: var(--bg); padding: 4px; border-radius: 10px; }
+#profileActions .btn { flex: 1; color: var(--text-2); background: none; border-color: transparent; }
+#profileActions .btn[aria-pressed="true"] { background: var(--surface-3); color: var(--text); border-color: var(--border); }
+#profileActions .btn[data-action="delete"][aria-pressed="true"] { color: #ff9ba6; }
+#profileActions .btn:hover { color: var(--text); }
+#profileError { font-family: var(--font-ui); font-size: 12px; }
+.btn:disabled { opacity: .55; cursor: default; }
+button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+
+@media (max-width: 1340px) {
+  .brand { min-width: auto; gap: 8px; }
+  .brand-text h1 { font-size: 14px; white-space: nowrap; }
+  .brand-text p { display: none; }
+  .topbar .btn { padding-inline: 8px; }
+  .toolbar-controls { flex-wrap: nowrap; gap: 5px; }
+  .toolbar-controls .control-group { min-width: 0; padding-inline: 4px; gap: 4px; }
+  .toolbar-controls .group-label { display: none; }
+  #profileSelect { min-width: 68px; max-width: 115px; }
+  .conn-chip { min-width: 136px; max-width: 152px; padding-inline: 9px; }
+  .autostart-pill { white-space: nowrap; }
+}
+@media (max-width: 1180px) {
+  .brand-text h1 { max-width: 84px; white-space: normal; }
+  .conn-chip { width: 140px; }
+}

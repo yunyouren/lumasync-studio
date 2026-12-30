@@ -265,8 +265,12 @@ impl Profile {
     }
 
     pub fn load(stem: &str) -> Result<Self, String> {
+        Self::load_from(&profiles_dir(), stem)
+    }
+
+    fn load_from(dir: &Path, stem: &str) -> Result<Self, String> {
         validate_profile_stem(stem)?;
-        let path = profiles_dir().join(format!("{stem}.json"));
+        let path = dir.join(format!("{stem}.json"));
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("读取方案 {} 失败: {e}", path.display()))?;
         let profile: Profile = serde_json::from_str(&text)
@@ -274,46 +278,141 @@ impl Profile {
         Ok(profile.normalize())
     }
 
-    pub fn save(&self, stem: &str) -> Result<Self, String> {
+    fn save_to(&self, dir: &Path, stem: &str, create: bool) -> Result<Self, String> {
+        use std::io::Write;
         validate_profile_stem(stem)?;
         let clean = self.clone().normalize();
-        let dir = profiles_dir();
-        std::fs::create_dir_all(&dir).map_err(|e| format!("创建方案目录失败: {e}"))?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建方案目录失败: {e}"))?;
         let path = dir.join(format!("{stem}.json"));
-        let tmp = dir.join(format!("{stem}.json.tmp"));
-        let json = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, json).map_err(|e| format!("写入方案失败: {e}"))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("保存方案失败: {e}"))?;
+        let json = serde_json::to_vec_pretty(&clean).map_err(|e| e.to_string())?;
+        if create {
+            // create_new also rejects case aliases on Windows, even in a race.
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+                .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    "已有同名方案，请换一个名称".to_string()
+                } else { format!("创建方案失败: {e}") })?;
+            if let Err(e) = file.write_all(&json).and_then(|_| file.sync_data()) {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(format!("写入新方案失败: {e}"));
+            }
+        } else {
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, json).map_err(|e| format!("写入方案失败: {e}"))?;
+            std::fs::rename(&tmp, &path).map_err(|e| format!("保存方案失败: {e}"))?;
+        }
         Ok(clean)
     }
 }
 
 fn validate_profile_stem(stem: &str) -> Result<(), String> {
-    if stem.trim().is_empty()
-        || stem == "."
-        || stem == ".."
-        || stem.chars().any(|ch| matches!(ch, '/' | '\\' | ':'))
+    let base = stem.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|prefix|
+            base.strip_prefix(prefix).is_some_and(|s| s.chars().count() == 1 && "123456789¹²³".contains(s)));
+    if stem.is_empty() || stem.trim() != stem || stem.ends_with('.') || device
+        || stem.encode_utf16().count() > 160
+        || stem.chars().any(|ch| ch.is_control() || r#"\/:*?"<>|"#.contains(ch))
     {
-        return Err("方案名无效".into());
+        return Err("方案名称无效，请避开特殊字符、保留名和末尾的点或空格".into());
     }
     Ok(())
 }
 
 pub fn list_profile_stems() -> Vec<String> {
+    list_in(&profiles_dir())
+}
+
+fn list_in(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
-    let dir = profiles_dir();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("json") {
+            if p.is_file() && p.extension().is_some_and(|s| s.eq_ignore_ascii_case("json")) {
                 if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                    out.push(stem.to_string());
+                    if validate_profile_stem(stem).is_ok() {
+                        out.push(stem.to_string());
+                    }
                 }
             }
         }
     }
     out.sort();
     out
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileAction { Load, Save, Copy, Rename, Delete }
+
+#[derive(Serialize)]
+pub struct Selection {
+    pub profile_stem: String,
+    pub profile: Profile,
+    pub profiles: Vec<String>,
+}
+
+// Complete the disk operations before changing the active broadcast or the editor.
+// The caller serializes changes to the current stem and settings.
+pub fn change_profile(
+    root: &Path, settings: &mut AppSettings, current: &str, action: ProfileAction,
+    target: &str, draft: Option<Profile>,
+) -> Result<Selection, String> {
+    use ProfileAction::*;
+    validate_profile_stem(current)?;
+    let dir = root.join("profiles");
+    let old = dir.join(format!("{current}.json"));
+    let creating = matches!(action, Copy | Rename);
+    let (stem, profile) = match action {
+        Load => (target.to_owned(), Profile::load_from(&dir, target)?),
+        Save => (current.to_owned(), draft.ok_or("缺少要保存的内容")?.save_to(&dir, current, false)?),
+        Copy | Rename => {
+            validate_profile_stem(target)?;
+            if target.to_lowercase().ends_with(".json") {
+                return Err("名称无需填写 .json 扩展名".into());
+            }
+            let mut p = if matches!(action, Rename) {
+                Profile::load_from(&dir, current)?
+            } else { draft.ok_or("缺少要复制的内容")? };
+            p.name = target.to_owned();
+            (target.to_owned(), p.save_to(&dir, target, true)?)
+        }
+        Delete => {
+            let next = list_in(&dir).into_iter()
+                .filter(|s| s.to_lowercase() != current.to_lowercase())
+                .find_map(|s| Profile::load_from(&dir, &s).ok().map(|p| (s, p)))
+                .ok_or("至少保留一个可用方案")?;
+            std::fs::create_dir_all(dir.join(".trash")).map_err(|e| format!("无法创建回收目录: {e}"))?;
+            next
+        }
+    };
+    let mut updated = settings.clone();
+    updated.last_profile = stem.clone();
+    let path = root.join("studio_settings.json");
+    let result = (|| -> Result<(), String> {
+        if settings.last_profile != stem || !path.is_file() { updated.save_to(&path)?; }
+        let remove = match action {
+            Rename => std::fs::remove_file(&old),
+            Delete => {
+                let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default().as_nanos();
+                let archive = dir.join(".trash").join(format!("{nonce}-{current}.json"));
+                std::fs::rename(&old, archive)
+            }
+            _ => Ok(()),
+        };
+        if let Err(e) = remove {
+            settings.save_to(&path).map_err(|undo| format!("方案操作失败: {e}，恢复偏好设置失败: {undo}"))?;
+            return Err(format!("无法移动原方案: {e}"));
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        if creating { let _ = std::fs::remove_file(dir.join(format!("{stem}.json"))); }
+        return Err(e);
+    }
+    *settings = updated;
+    Ok(Selection { profile_stem: stem, profile, profiles: list_in(&dir) })
 }
 
 #[cfg(test)]
@@ -349,6 +448,51 @@ mod tests {
     }
 
     #[test]
+    fn profile_management_preserves_original_and_only_deletes_into_trash() {
+        let root = std::env::current_exe().unwrap().parent().unwrap().join(format!(
+            "profiles-test-{}-{}", std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = root.join("profiles");
+        let mut s = AppSettings::default();
+        let mut p = Profile::default();
+        p.brightness = 53;
+        let act = |s: &mut AppSettings, op, name, draft| {
+            let current = s.last_profile.clone();
+            change_profile(&root, s, &current, op, name, draft)
+        };
+        use ProfileAction::*;
+        act(&mut s, Save, "", Some(p.clone())).unwrap();
+        let original = std::fs::read(dir.join("default.json")).unwrap();
+        assert!(act(&mut s, Delete, "", None).is_err());
+        assert!(act(&mut s, Copy, "DeFaUlT", Some(p.clone())).is_err());
+        assert!(act(&mut s, Copy, "../bad", Some(p.clone())).is_err());
+        p.brightness = 85;
+        let copy = act(&mut s, Copy, "暖灰", Some(p)).unwrap();
+        assert_eq!(s.last_profile, "暖灰");
+        assert_eq!(copy.profile.brightness, 85);
+        assert_eq!(copy.profiles.len(), 2);
+        assert!(act(&mut s, Rename, "default", None).is_err());
+        act(&mut s, Rename, "阅读", None).unwrap();
+        assert_eq!(s.last_profile, "阅读");
+        assert!(!dir.join("暖灰.json").exists());
+        assert_eq!(Profile::load_from(&dir, "阅读").unwrap().name, "阅读");
+        assert_eq!(AppSettings::load_from(&root.join("studio_settings.json")).last_profile, "阅读");
+        let deleted = act(&mut s, Delete, "", None).unwrap();
+        assert_eq!(deleted.profile.brightness, 53);
+        assert_eq!(deleted.profiles, vec!["default"]);
+        assert_eq!(std::fs::read_dir(dir.join(".trash")).unwrap().count(), 1);
+        assert_eq!(original, std::fs::read(dir.join("default.json")).unwrap());
+        std::fs::write(dir.join("broken.json"), "{").unwrap();
+        assert!(act(&mut s, Delete, "", None).is_err());
+        assert!(act(&mut s, Load, "broken", None).is_err());
+        std::fs::create_dir(root.join("studio_settings.json.tmp")).unwrap();
+        assert!(act(&mut s, Copy, "回滚", Some(Profile::default())).is_err());
+        assert!(!dir.join("回滚.json").exists());
+        assert_eq!(s.last_profile, "default");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn profile_stem_rejects_path_components() {
         for stem in [
             "",
@@ -356,7 +500,7 @@ mod tests {
             "../outside",
             r"..\outside",
             "nested/name",
-            "C:outside",
+            "C:outside", "NUL", "com4.a", "AUX", "PRN", "file.", "Lpt²", " ?", "x\n", "x*",
         ] {
             assert!(validate_profile_stem(stem).is_err(), "accepted {stem:?}");
         }

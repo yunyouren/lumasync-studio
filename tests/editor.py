@@ -1,0 +1,169 @@
+"""Isolated editor regressions. Uses Edge and Playwright. No hardware or user profile access."""
+import os
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parent.parent
+MOCK = r"""
+window.calls = [];
+window.events = {};
+const pages = ["晨间卡片", "晚间卡片", "午间卡片"].map((name, i) => ({
+    id: "card" + i, name, duration: 8, enabled: true, program: "custom_card",
+    settings: { title: name, color: "#ffaa00" },
+}));
+const profile = { name:"default", brightness:100, pages };
+const profiles = { default: structuredClone(profile), spare: structuredClone(profile) };
+const port = { name:"COM5", is_lumasync: true };
+const status = { running:true, connected:true, port:port.name, firmware:"TEST", active_index:0,
+    active_page_name:pages[0].name, effective_brightness:100, chunks:12 };
+const autostart = {enabled:true, matches_current:true, method:"registry"};
+const bootstrap = {
+  version:"3.1.0", build:"1234567890", app_root:"test-root", profile, profile_stem:"default",
+  status, autostart, ports:[port], profiles:Object.keys(profiles), api_port:18428,
+  schemas:[{type_id:"custom_card", name:"自定义卡片", description:"编辑卡片文字及颜色", source:"内置 (Rust)",
+    fields:[{type:"text", key:"title", label:"标题"}, {type:"color", key:"color", label:"强调色"}]}],
+  themes:["industrial","warm","oled","cyber","wallpaper"].map(id=>({id, label:id})),
+  settings:{last_profile:"default", port:"COM5",theme:"warm",clock_font:"sans",minimize_to_tray:true}
+};
+const img = new URL("../demo_poster.png", location.href).href;
+window.__TAURI__ = {
+  event:{listen:(name, fn)=>{ window.events[name]=fn; }},
+  core:{invoke:async (cmd, args={})=>{
+    calls.push([cmd,structuredClone(args)]);
+    switch(cmd){
+      case "get_bootstrap": return structuredClone(bootstrap);
+      case "get_live_status": return status;
+      case "get_autostart_status": return autostart;
+      case "get_preview_frame":
+        if(args.page.id === "card2") await new Promise(r => setTimeout(r,250));
+        return { data_url:img, revision:1, accent:args.page.settings.color, refresh_ms:60000 };
+      case "get_page_thumbnails": return args.pages.map(()=>img);
+      case "profile_command": {
+        let {action,current,target,profile}=args;
+        if(action==="save") { target=current; profiles[current]=profile; }
+        if(action==="copy" || action==="rename"){
+          if(profiles[target]) throw Error("已有同名方案");
+          profiles[target]=structuredClone(profile || profiles[current]);
+          if(action==="rename")delete profiles[current];
+        }
+        if(action==="delete"){delete profiles[current]; target=Object.keys(profiles)[0]; }
+        return structuredClone({profile:profiles[target], profile_stem:target,profiles:Object.keys(profiles)});
+      }
+      case "get_diagnostics":return {version:bootstrap.version, build:bootstrap.build, status, autostart,
+        api_port:18428, tray_ready:true, pid:123, gpu_source:"NVML",last_error:"模拟断线后已重连",exe:"C:\\test\\LumasyncStudio.exe"};
+      case "save_app_settings_cmd":return {settings:args.settings,autostart,api_port:18428};
+      case "set_editor_dirty": case "update_profile_live": case "quit_studio": return;
+      default: throw Error(cmd);
+    }
+  }}
+};
+"""
+
+
+def run():
+    with sync_playwright() as engine:
+        browser = engine.chromium.launch(channel="msedge", headless=True)
+        page = browser.new_page(viewport={"width": 1120, "height": 700})
+        page.set_default_timeout(4000)
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.add_init_script(MOCK)
+        page.goto((ROOT / "ui" / "index.html").as_uri())
+        el = page.locator
+        click = page.click
+        js = page.evaluate
+
+        def capture(name):
+            if os.environ.get("STUDIO_SCREENSHOTS"):
+                dest = Path(os.environ["STUDIO_SCREENSHOTS"])
+                dest.mkdir(exist_ok=True, parents=True)
+                page.wait_for_timeout(200)
+                page.screenshot(path=str(dest / (name + ".png")))
+
+        def count(cmd):
+            return js("cmd => calls.filter(([name])=>name===cmd).length", cmd)
+
+        def layout():
+            assert js("document.querySelector('.topbar').scrollWidth <= innerWidth + 1")
+            assert js("document.querySelector('.workspace').scrollWidth <= innerWidth + 1")
+            assert js("document.querySelector('.topbar').clientHeight < 84")
+            assert js("document.querySelector('.autostart-pill').getBoundingClientRect().right <= document.querySelector('.conn-chip').getBoundingClientRect().left")
+            assert js("document.querySelector('#applyChangesBtn').getBoundingClientRect().bottom <= innerHeight")
+
+        page.wait_for_selector("#thumb-2[src]")
+        layout()
+        capture("compact")
+        assert count("get_page_thumbnails") == 1
+        first = '[data-key="title"]'
+        page.fill(first, "新的文案")
+        click('[data-index="1"]')
+        click('[data-index="0"]')
+        assert page.input_value(first) == "新的文案"
+        assert count("update_profile_live") == 0
+        assert count("get_page_thumbnails") == 2
+        assert js("calls.filter(c=>c[0]==='get_page_thumbnails').at(-1)[1].pages.length") == 1
+        edits = count("get_preview_frame")
+        page.fill(first, "自动预览")
+        page.fill('[data-key="color"]', "#22aa99")
+        page.wait_for_timeout(460)
+        assert count("get_preview_frame") == edits + 1
+        assert js("calls.filter(c=>c[0]==='get_preview_frame').at(-1)[1].page.settings.color") == "#22aa99"
+        assert count("update_profile_live") == 0
+        click('[data-index="2"]')
+        click('[data-index="0"]')
+        page.wait_for_timeout(320)
+        assert js("document.querySelector('#ambientGlow').style.background") == "rgb(34, 170, 153)"
+        page.select_option("#profileSelect", "spare")
+        click('#choiceDialog button[value="cancel"]')
+        assert page.input_value("#profileSelect") == "default"
+        assert page.input_value(first) == "自动预览"
+        page.reload()
+        click("#choiceAccept")
+        page.wait_for_selector("#thumb-0[src]")
+        assert page.input_value(first) == "自动预览"
+        click("#applyChangesBtn")
+        assert count("update_profile_live") == 1
+        js("void events['editor-quit-request']()")
+        page.wait_for_selector("#choiceDialog[open]")
+        capture("unsaved")
+        page.keyboard.press("Escape")
+        assert count("quit_studio") == 0
+        page.keyboard.press("Control+s")
+        page.wait_for_selector("#dirtyBadge.hidden", state="attached")
+        click("#saveAsBtn")
+        capture("manage")
+        page.fill("#profileName", "default")
+        click("#profileSubmit")
+        assert "同名" in el("#profileError").inner_text()
+        page.fill("#profileName", "新副本")
+        click("#profileSubmit")
+        assert page.input_value("#profileSelect") == "新副本"
+        click("#saveAsBtn")
+        click('[data-action="rename"]')
+        page.fill("#profileName", "长名称" * 23)
+        click("#profileSubmit")
+        assert page.input_value("#profileSelect") == "长名称" * 23
+        layout()
+        click("#saveAsBtn")
+        click('[data-action="delete"]')
+        capture("delete")
+        click("#profileSubmit")
+        click("#choiceAccept")
+        page.wait_for_selector("#profileDialog", state="hidden")
+        assert page.input_value("#profileSelect") == "default"
+        page.set_viewport_size({"width":1380, "height":840})
+        layout()
+        capture("wide")
+        page.fill(first, "保存并退出")
+        click("#exitBtn")
+        click("#choiceAccept")
+        page.wait_for_function("calls.some(([cmd])=>cmd==='quit_studio')")
+        assert js("calls.filter(c=>c[0]==='profile_command').at(-1)[1].profile.pages[0].settings.title") == "保存并退出"
+        assert not errors, errors
+        browser.close()
+        print("PASS editor drafts, preview, thumbnail delta, stale replies, dialogs, profiles, exit and layout")
+
+
+if __name__ == "__main__":
+    run()
