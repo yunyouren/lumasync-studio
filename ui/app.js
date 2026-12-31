@@ -68,10 +68,19 @@ function captureEdit(event) {
   clearTimeout(state.previewTimer);
   ++previewRequest;
   if (event?.isComposing) return;
-  editTimer = setTimeout(() => {
+  editTimer = setTimeout(async () => {
     renderPlaylist();
     refreshThumbnails();
     tickPreview();
+    try {
+      const sent = JSON.stringify(state.profile);
+      await invoke("update_profile_live", { profile: state.profile });
+      appliedProfile = sent;
+      refreshDraftState();
+      setStatus("已同步到小屏，待保存");
+    } catch (err) {
+      setStatus("同步小屏失败，仍保留编辑内容 · " + (err?.message || err), true);
+    }
   }, 300);
 }
 
