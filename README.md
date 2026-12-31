@@ -1,97 +1,63 @@
-# Lumasync Studio 3.1
+# Lumasync Studio
 
-Windows 桌面小屏控制器。Rust 负责渲染、串口和后台轮播，Tauri 负责编辑器和系统托盘。在 856×280 画布绘制，降采样到 428×140 RGB565 后按变化分块发送。
+Windows 桌面小屏控制器，适用于 428×140 RGB565 USB 小屏。
 
-## 日常使用
+![编辑器预览](docs/assets/editor-wide.png)
 
-- 桌面快捷方式和当前用户安装目录统一使用 `%LOCALAPPDATA%\Programs\LumasyncStudio\LumasyncStudio.exe`。托盘图标可能在 Windows 的隐藏图标区。再次双击程序会唤醒已有窗口。
-- 编辑文字、颜色或其他属性后，停顿约 300 毫秒会刷新预览。切页或排序保留编辑结果。编辑内容会自动热更新到当前轮播。点击 **保存方案** 或按 **Ctrl+S** 后，修改才会写入方案文件。
-- 在 **方案 → 管理** 中可以将当前内容另存为副本、重命名或删除当前方案。重名不会覆盖其他方案。删除后切换到另一个可用方案，原文件保留在 `profiles/.trash/`，可将它复制回上级目录并换一个未使用的文件名。至少保留一个可用方案。
-- 切换方案或从界面退出时，未保存的修改会触发提示。关闭到托盘时，无草稿的编辑器会释放 WebView，有草稿时隐藏并挂起。编辑器会在本机暂存当前草稿，重新打开同一方案时可选择恢复。请用保存功能长期保留修改。
-- 窗口大小、位置和最大化状态在关闭时保存到 `studio_window.json`。如果原显示器已断开，窗口会在可见屏幕重新打开。
-- 点击右上角的连接状态可选择或刷新串口。待机时可以单页上屏，轮播时可以切页和锁页。时钟样式在时钟页的内容设置中调整，对全部时钟页生效。插件目录和重扫入口在 **设置 → 插件管理**。
-- 右下角 **启动诊断** 显示当前运行路径、版本、构建编号、串口、自启、系统托盘、本地 API、显卡采集方式和最近异常。待机时可发送演示海报，轮播时可测试通知插播。托盘菜单按实际状态显示开始、停止、锁定或解锁。
-- 轮播期间，锁屏动作选“熄屏”或 Windows 关闭当前会话显示器时，程序会发出亮度 0 和清屏指令，暂停发送画面。显示器联动可在 **设置 → 锁屏与夜间护屏** 单独关闭。系统即将睡眠时也会尝试熄屏，唤醒后重新连接并按锁屏、显示器、闲置和夜间策略恢复亮度。停止轮播后程序释放串口，不再控制小屏。零亮度回执不能证明背光已断电。
-- 番茄钟的数字、百分比和圆环按同一个计时器每秒更新，暂停后画面不变时不重复发送。
-- 串口断线后会自动重试。重连前收到的亮度、页面、方案和锁定操作仍按顺序生效。临时通知按有效期显示。锁屏保护、闲置降亮和夜间设置继续优先。
+Lumasync Studio 使用 Rust + Tauri v2，提供内容编辑、串口通信、低功耗轮播、系统监控、待办清单和 AI 工作状态显示。
 
-## 待办清单与 AI 工作状态
+## 功能演示
 
-在「添加内容」中选择这两页，保存方案后下次启动仍会显示。已有方案不会自动增加新页面。
+### 待办清单
 
-- **待办清单** 在右侧输入后回车，点击标题编辑，Esc 取消，勾选完成，星标置顶，拖动排序（跨组拖动会跟随目标的置顶状态）。可撤销最近一次删除，下一次修改后失效。清单立即写入程序目录的 `todos.json`，独立于方案草稿，安装版和便携版分别保存。上限 500 项，每项最多 120 字。已完成项可展开恢复。
+![待办清单](docs/assets/todos.png)
+
+支持添加、编辑、完成、置顶、拖动排序、撤销删除和自动保存。
 
 ### AI 工作状态
 
-添加一次即可在同一页显示多个来源。右侧可分别接入或移除，下次启动需要保留页面时请保存方案。接入是用户级设置，删除轮播页不会取消接入。请使用同一位置的程序管理接入，避免同时从安装版和便携版注册两份命令。
+![AI 工作状态](docs/assets/ai-status.png)
 
-| 来源 | 用户配置与生效方式 | 识别范围 |
-| --- | --- | --- |
-| [Codex](https://developers.openai.com/codex/hooks/) | `$CODEX_HOME/hooks.json`，默认 `%USERPROFILE%\.codex\hooks.json`。在设置的 Hooks 中审核并信任后新建会话 | 提交、权限请求、工具返回、本轮结束、中断、会话结束 |
-| [Gemini CLI](https://geminicli.com/docs/hooks/reference/) | `%USERPROFILE%\.gemini\settings.json`，重新启动 CLI | BeforeAgent 到 AfterAgent，以 ToolPermission 通知识别授权请求，工具返回后恢复工作状态 |
-| [Antigravity App / IDE](https://antigravity.google/docs/hooks/) | `%USERPROFILE%\.gemini\config\hooks.json` 中的 `lumasync-studio`，在 Hooks 管理页核对，必要时重启 | 从首次 PreInvocation 计时，后续调用不重置，Stop 表示本轮结束。没有单独的授权事件 |
+支持 Codex、Gemini CLI 和 Antigravity，多会话显示工作中、请求授权、本轮结束和状态未知。
 
-- 「已配置」表示命令已写入。「已收事件」表示本次启动后曾收到该来源的有效事件，不保证仍在运行。仅支持会触发本机 Hooks 的客户端，不包括 Gemini 网页聊天。授权请求不代表已批准，本轮结束不代表项目成功。
-- 事件处理程序从标准输入提取来源、项目文件夹名、事件类型、时间和散列后的会话或轮次标识，不保存聊天、完整路径、命令和工具结果。项目名会显示在小屏。数据仅保留在运行中的程序内。15 分钟没有更新标记未知，一小时后隐藏，结束或中断保留 5 分钟，会话关闭时移除。最多显示 3 个会话，优先展示授权请求。
-- 可分别设置授权请求插播（8 秒）和本轮结束插播（5 秒）。锁页、熄屏、断线或已有通知时不抢屏。待办、AI 和音乐页可在无内容时跳过，手动切页不受限制。所有页面都被跳过时停留在当前页。
-- 命令行可用 `--ai-hooks gemini status` 检查配置。来源可选 `codex`、`gemini`、`antigravity`，操作可选 `status`、`enable`、`remove`。`--status` 中的 `ai_sources` 列出已收到事件的来源，不含项目名。
+### 系统监控
 
-## 内容与资源使用
+![系统监控](docs/assets/system-monitor.png)
 
-支持时钟天气、系统监控、正在播放、番茄钟、倒计时、跑马灯、自定义卡片和相册。外部插件示例见 `examples/`，插件清单放在 `my_plugins/`。只启用信任的插件。
+## 快速开始
 
-- 时钟按下一秒或下一分钟刷新。天气请求进行中会额外检查返回结果。静态相册每两秒核对文件版本，未变化时复用原图。GIF 使用原始帧间隔，零时长按 10 毫秒处理。硬件传输较慢时按时间轴跳过已过期的帧。
-- 单文件和单张解码内容各限 64 MiB，单边不超过 8192 像素，GIF 最多 512 帧。超出限制时显示错误卡。解码缓存最多保留 16 项，总计 96 MiB，解码过程有额外临时缓冲。相册最多缓存 8 个来源，每个目录最多读取 4096 张图片。
-- 音乐页读取 Windows 媒体会话。播放器未提供有效时间轴时只显示曲目信息和封面。未匹配到同步歌词或尚未到第一句时，歌词行自动隐藏。预览下方的“小屏当前显示”指实际轮播页。
-- 系统监控按相邻采样间的非空闲处理器时间计算 CPU 占用。频率前的 `~` 表示估算值，使用每个有有效数据的逻辑处理器的标称频率乘以 Windows 性能比例后取平均。任务管理器的采样窗口和统计口径可能不同。
-- 内存用量为 Windows 可用物理总量减去当前可用量，C 盘显示空间占用。容量以 GiB 计。网速汇总已连接物理网卡的收发字节增量，含局域网流量，排除代理隧道和虚拟网卡。首次采样、休眠恢复或计数器不可用时，对应数值显示 `--`。
-- 系统监控优先使用系统目录中的 NVIDIA NVML，缺失或不可用时回退到 `nvidia-smi`。监控和媒体页按需采集，字体归属和字宽按内容复用。选中页的缩略图直接使用编辑预览帧。列表中其余可见的内置动态页约每 3 秒刷新一次，窗口隐藏后暂停刷新。
-- `studio_startup.log` 和上一份 `.log.1` 各限 512 KiB。天气文件最多 32 个，合计不超过 2 MiB。程序不会因这项清理删除方案、用户图片、插件或浏览器数据。
+从 Releases 页面下载便携版，解压后运行 LumasyncStudio.exe。
 
-## 本机 HTTP 推送 API（`127.0.0.1:18428`）
+1. 连接兼容的小屏设备。
+2. 启动程序并选择串口。
+3. 点击 添加内容 选择页面。
+4. 修改后点击 保存方案 或按 Ctrl+S。
+5. 在设置中按需开启开机自启和护屏。
 
-| 接口 | 方法 | 说明 |
-|---|---|---|
-| `/api/status` | `GET` | 查询运行状态、固件、当前页、亮度、锁定状态 |
-| `/api/notify` | `POST` | 临时插播文字通知卡片（JSON：`title`、`body`、`badge`、`accent`、`duration`） |
-| `/api/frame?duration=6` | `POST` | 直接推送 PNG/JPEG/WebP 图片字节到小屏临时显示 |
-| `/api/brightness` | `POST` | 设置亮度 `{"value": 0..100}` |
-| `/api/page` | `POST` | `{"action":"next"}` 等，支持 `next`、`prev`、`lock`、`unlock`、`toggle_lock`、`select` |
-| `/api/broadcast` | `POST` | `{"action":"start"}` 等，支持 `start`、`stop`、`toggle` |
+编辑内容会自动热更新到当前轮播。保存方案会写入方案文件。
 
-## 命令行诊断和控制
+## AI 接入
 
-在 PowerShell 运行。诊断命令输出 UTF-8 JSON，使用 Windows 会话内的事件和共享内存，不依赖本地 HTTP API。即使程序已经退出也可检查版本和自启配置。
+| 来源 | 配置位置 |
+| --- | --- |
+| Codex | USERPROFILE/.codex/hooks.json |
+| Gemini CLI | USERPROFILE/.gemini/settings.json |
+| Antigravity | USERPROFILE/.gemini/config/hooks.json |
 
-```powershell
-$exe = Join-Path $env:LOCALAPPDATA 'Programs\LumasyncStudio\LumasyncStudio.exe'
-& $exe --status   | ConvertFrom-Json
-& $exe --diagnose | ConvertFrom-Json
-```
+接入后请在对应工具中审核 Hooks 配置，并重新启动工具。
 
-- `running` 表示主程序是否在运行，`status.running` 表示是否在轮播，`status.connected` 表示串口是否已连接。`tray_ready` 表示系统托盘图标已注册，Windows 仍可将它折叠到隐藏区域。
-- `--show` 唤醒主窗口。未运行时打开编辑器，默认不启动轮播。
-- `--quit` 正常停止轮播，释放串口并退出。重复调用无副作用。
-- `--restart` 等待旧实例正常退出，从调用命令的目录重新加载配置，按保存的静默启动和轮播偏好启动。这两条控制命令适用于脚本，不显示交互确认框。请先保存草稿。
-- `--minimized` 启动到托盘，`--autostart-broadcast` 启动后开始轮播，`--profile <name>` 指定不含扩展名的初始方案。可组合使用这三项。
-- `--selftest` 单独运行无界面自检，在程序目录生成 `studio_selftest.json`。它检查十个内置程序、卡片和护屏策略，不占用串口。
+## 功耗策略
 
-## 本机发布与回退
+静态页面只在变化时刷新，时钟按秒或分钟刷新，系统监控按需采集，窗口隐藏后暂停预览，锁屏和睡眠时降低亮度并暂停发送，只发送变化的 RGB565 分块。
 
-在项目根目录运行，使用已安装的 Rust、Windows 构建工具和本地依赖缓存。
+## 开发与发布
 
-```powershell
+~~~powershell
+cargo test --manifest-path src-tauri/Cargo.toml --locked --offline
+python tests/editor.py
 .\build_release.ps1
-```
+~~~
 
-脚本先测试和编译，在全新目录里自检并核对版本，再把同一个 EXE 发布到当前用户安装目录、工作区的 `LumasyncStudio\` 和 `LumasyncStudio-portable.zip`。压缩包只含 EXE、说明、默认素材和示例，不包含个人配置。更新保留原有方案、插件、壁纸、偏好和开机自启状态。
+## 许可证
 
-若旧实例正在运行，脚本确认目标进程后请求正常退出，替换文件，再恢复先前的窗口和轮播状态。3.1 起会检查未保存草稿、托盘和构建编号，恢复当前播放页、亮度和锁定状态。连接过小屏时还会检查重连和首帧。启动检查失败会尝试恢复旧文件并重新启动原版本。没有运行实例时，发布完成后保持退出状态。
-
-- `.\build_release.ps1 -Rollback` 使用安装目录中 `cache\LumasyncStudio.previous.exe` 回退一版，同时重建便携包。保留当前配置，不回退用户数据。两次版本间的切换可逆。
-- `-SkipInstall` 仅更新便携版，`-SkipZip` 跳过 ZIP。日常发布建议使用默认参数。
-- `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline` 执行 Rust 测试。连接物理网卡后可追加 `live_system_readings -- --ignored --nocapture`，每秒输出一组读数，共六组。具备 NVIDIA 驱动的机器可追加 `compare_local_gpu_readers -- --ignored` 比对 NVML 和兼容方案。播放媒体时可追加 `live_media_card -- --ignored --nocapture` 检查时间轴是否可用和封面尺寸。
-- `.\tests\release.ps1` 在隔离目录模拟更新和失败回退。关闭主程序后，加上 `-TestRuntime` 可用独立配置验证关闭 HTTP 后的诊断和串口断线状态。如果本机还保留另一份 3.1 或更新的构建，会额外演练真实进程启动检查失败后的回退。
-- `python tests/editor.py` 使用 Playwright 和本机 Edge 验证编辑器，测试时通过模拟接口隔离个人数据和串口。
-
-原 Python 项目保留在 `../lumasync_control/`，可供查阅串口协议和脚本示例。
+本项目使用 MIT License，详见 LICENSE。
