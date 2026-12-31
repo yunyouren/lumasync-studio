@@ -127,6 +127,8 @@ pub fn report(app: Option<&AppHandle>, detailed: bool) -> Value {
         "editor_dirty": state.as_ref().is_some_and(|s| s.editor_dirty.load(Ordering::SeqCst)),
         "tray_ready": app.is_some_and(tray_ready),
         "api_port": api_port, "status": status,
+        "ai_sources": state.as_ref().map(|s| s.ctx.work.ai.lock().unwrap().sources()),
+        "ai_visible_sessions": state.as_ref().map(|s| s.ctx.work.card(true, 3, false).rows.len()),
         "gpu_source": state.as_ref().and_then(|s| s.ctx.system.gpu_source()),
         "time": chrono::Local::now().to_rfc3339(),
     });

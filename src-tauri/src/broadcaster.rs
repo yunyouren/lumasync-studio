@@ -22,6 +22,7 @@ pub enum BroadcastCmd {
     SelectPage(usize),
     SetLock(bool),
     Refresh,
+    Ai(crate::work::Provider, crate::work::Kind),
     BeforeSleep(Sender<()>),
     Resume,
     Notify {
@@ -90,6 +91,7 @@ struct Toast {
     until: Instant,
     content: ToastContent,
     rendered: bool,
+    ai: bool,
 }
 
 enum ToastContent {
@@ -104,6 +106,7 @@ impl Toast {
             until: Instant::now() + Duration::from_secs_f64(seconds),
             content,
             rendered: false,
+            ai: false,
         }
     }
 
@@ -146,7 +149,7 @@ impl Playback {
         }
     }
 
-    fn pages(&self) -> impl Iterator<Item = &crate::settings::ProfilePage> {
+    fn pages(&self) -> impl Iterator<Item = &crate::settings::ProfilePage> + Clone {
         self.profile.pages.iter().filter(|p| p.enabled)
     }
 
@@ -154,6 +157,19 @@ impl Playback {
         self.idx = index.min(self.pages().count().saturating_sub(1));
         self.started = Instant::now();
         self.toast = None;
+    }
+
+    fn next_available(&self, ctx: &RenderContext, start: usize) -> usize {
+        let count = self.pages().count();
+        self.pages().cycle().skip(start).take(count).enumerate().find_map(|(offset, pg)| {
+            let skip = pg.settings.get("skip_idle").and_then(|v| v.as_bool()) == Some(true);
+            let idle = skip && match pg.program.as_str() {
+                "todos" | "ai_status" => ctx.work.card(pg.program == "ai_status", 1, false).rows.is_empty(),
+                "now_playing" => ctx.media.is_empty(),
+                _ => false,
+            };
+            (!idle).then_some((start + offset) % count)
+        }).unwrap_or(self.idx)
     }
 
     fn apply(&mut self, cmd: BroadcastCmd, ctx: &RenderContext) -> bool {
@@ -189,6 +205,22 @@ impl Playback {
             BroadcastCmd::SetLock(value) => {
                 self.locked = value;
                 self.started = Instant::now();
+            }
+            BroadcastCmd::Ai(provider, kind) => {
+                use crate::work::Kind;
+                let alerts = self.pages().any(|pg| pg.program == "ai_status"
+                    && pg.settings.get(if kind == Kind::Ended { "end_alerts" } else { "alerts" })
+                        .or_else(|| pg.settings.get("alerts")).and_then(|v| v.as_bool()) != Some(false));
+                if alerts && !self.locked && self.toast.is_none() && matches!(kind, Kind::Priority | Kind::Ended) {
+                    let (title, body, color, duration) = if kind == Kind::Priority {
+                        ("请求授权", "请返回应用查看", "#ec852b", 8.)
+                    } else {
+                        ("本轮结束", "请返回应用查看结果", "#28b881", 5.)
+                    };
+                    let mut toast = Toast::new(ToastContent::Text(title.into(), body.into(), provider.label().into(), color.into()), duration);
+                    toast.ai = true;
+                    self.toast = Some(toast);
+                }
             }
             BroadcastCmd::Refresh | BroadcastCmd::BeforeSleep(_) | BroadcastCmd::Resume => {}
             BroadcastCmd::Notify {
@@ -267,6 +299,7 @@ fn run(
             f(&mut s);
         }
     };
+    player.idx = player.next_available(ctx, player.idx);
     update(&|s| {
         *s = BroadcastStatus {
             running: true,
@@ -311,6 +344,9 @@ fn run(
                     screen = None;
                     retry_at = Instant::now();
                     retry = Duration::from_secs(1);
+                }
+                if matches!(cmd, BroadcastCmd::Ai(..)) && (screen.is_none() || blanked) {
+                    continue;
                 }
                 redraw |= !matches!(
                     cmd,
@@ -416,6 +452,10 @@ fn run(
                 policy_due = Instant::now() + Duration::from_secs(1);
             }
             wake = policy_due;
+            if (blanked || player.locked) && player.toast.as_ref().is_some_and(|t| t.ai) {
+                player.toast = None;
+                frame_due = Instant::now();
+            }
             if blanked {
                 return Ok(());
             }
@@ -454,7 +494,8 @@ fn run(
                     )
                 };
                 if player.started.elapsed() >= duration(player) {
-                    player.select((player.idx + 1) % count);
+                    let next = player.next_available(ctx, (player.idx + 1) % count);
+                    player.select(next);
                     update(&|s| player.publish(s));
                     frame_due = Instant::now();
                     last_frame = None;
@@ -523,6 +564,25 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conditional_pages_and_ai_alerts_respect_locks() {
+        use crate::work::Kind;
+        let ctx = RenderContext::new("sans".into());
+        let mut profile = Profile::default();
+        profile.pages[0].program = "ai_status".into();
+        profile.pages[0].settings.insert("skip_idle".into(), true.into());
+        let mut player = Playback::new(profile, AppSettings::default());
+        assert_eq!(player.next_available(&ctx, 0), 1);
+        player.apply(BroadcastCmd::SetLock(true), &ctx);
+        player.apply(BroadcastCmd::Ai(crate::work::Provider::Codex, Kind::Priority), &ctx);
+        assert!(player.toast.is_none());
+        player.apply(BroadcastCmd::SetLock(false), &ctx);
+        player.apply(BroadcastCmd::Ai(crate::work::Provider::Codex, Kind::Priority), &ctx);
+        let until = player.toast.as_ref().unwrap().until;
+        player.apply(BroadcastCmd::Ai(crate::work::Provider::Codex, Kind::Ended), &ctx);
+        assert_eq!(player.toast.as_ref().unwrap().until, until);
+    }
 
     #[test]
     fn commands_during_retry_survive_in_order_and_stop_interrupts_wait() {

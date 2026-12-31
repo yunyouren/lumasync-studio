@@ -17,6 +17,8 @@ mod settings;
 mod system_metrics;
 mod telemetry;
 mod theme;
+mod work;
+mod ai_hooks;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -371,6 +373,7 @@ fn show_or_create_main_window(app: &AppHandle) -> Result<(), String> {
     let data_dir = webview_data_dir();
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Lumasync Studio — 小屏内容工坊")
+        .disable_drag_drop_handler()
         .data_directory(data_dir)
         .background_color(tauri::window::Color(11, 13, 18, 255))
         .inner_size(1380.0, 840.0)
@@ -582,6 +585,37 @@ fn nav_page(state: tauri::State<'_, AppState>, direction: String) {
 fn set_page_lock(state: tauri::State<'_, AppState>, locked: bool) {
     if let Some(ref h) = *state.broadcast.lock().unwrap() {
         h.send(BroadcastCmd::SetLock(locked));
+    }
+}
+
+#[tauri::command]
+fn ai_sources(state: tauri::State<'_, AppState>) -> Vec<work::Provider> {
+    state.ctx.work.ai.lock().unwrap().sources()
+}
+
+#[tauri::command]
+fn get_todos(state: tauri::State<'_, AppState>) -> Result<Vec<work::Todo>, String> {
+    state.ctx.work.todos.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn save_todos(state: tauri::State<'_, AppState>, items: Vec<work::Todo>) -> Result<(), String> {
+    state.ctx.work.save(items)?;
+    if let Some(h) = state.broadcast.lock().unwrap().as_ref() {
+        h.send(BroadcastCmd::Refresh);
+    }
+    Ok(())
+}
+
+fn receive_ai(app: &AppHandle, msg: work::Message) {
+    let state = app.state::<AppState>();
+    let provider = msg.provider;
+    let change = state.ctx.work.ai.lock().unwrap().receive(msg, std::time::Instant::now());
+    if let Some(kind) = change {
+        if let Some(h) = state.broadcast.lock().unwrap().as_ref() {
+            h.send(BroadcastCmd::Ai(provider, kind));
+        }
+        let _ = app.emit("ai-update", provider);
     }
 }
 
@@ -843,6 +877,33 @@ fn load_tray_icon() -> TauriImage<'static> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--ai-hooks") {
+        let result = match args.get(2).and_then(|arg| serde_json::from_value::<work::Provider>(json!(arg)).ok()) {
+            Some(provider) if args.len() == 4 => match args[3].as_str() {
+                "enable" => ai_hooks::ai_hooks(provider, Some(true)),
+                "remove" => ai_hooks::ai_hooks(provider, Some(false)),
+                "status" => ai_hooks::ai_hooks(provider, None),
+                _ => Err("无效操作".into()),
+            },
+            _ => Err("无效来源".into()),
+        };
+        match result {
+            Ok(status) => { let _ = instance::print_report(&json!({"status":status})); }
+            Err(error) => {
+                let _ = instance::print_report(&json!({"error":error}));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(provider) = work::Provider::ALL.into_iter().find(|p| args.get(1).map(String::as_str) == Some(p.flag())) {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if std::io::stdin().take(8 * 1024 * 1024).read_to_end(&mut buf).is_ok() {
+            if let Some(msg) = work::parse(provider, &buf) { let _ = instance::send_ai(msg); }
+        }
+        return;
+    }
     match instance::parse(&args[1..]) {
         Err(message) => {
             log_startup_error(&message);
@@ -951,6 +1012,10 @@ fn main() {
             push_poster_once,
             nav_page,
             set_page_lock,
+            get_todos,
+            save_todos,
+            ai_hooks::ai_hooks,
+            ai_sources,
             focus_action,
             send_test_notify,
             list_ports_cmd,

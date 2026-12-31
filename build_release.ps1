@@ -312,8 +312,8 @@ function Invoke-StudioRelease {
         Copy-StudioAssets $stage
         Invoke-StudioCommand $exe "--selftest"
         $report = Get-Content -LiteralPath (Join-Path $stage "studio_selftest.json") -Raw -Encoding UTF8 | ConvertFrom-Json
-        if (-not $report.ok -or $report.program_count -ne 8 -or $report.root -ne $stage) {
-            throw "Staged selftest did not pass for all eight programs."
+        if (-not $report.ok -or ($report.program_count -ne 10 -and -not ($Rollback -and $report.program_count -eq 8)) -or $report.root -ne $stage) {
+            throw "Staged selftest did not pass for all expected programs."
         }
         if (-not $Rollback -and (-not $report.build -or $report.version -ne (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion)) {
             throw "Staged build number or version mismatch."

@@ -1,4 +1,4 @@
-//! 8 native 2× antialiased content programs + external JSON/PNG plugin bridge.
+//! 10 native 2× antialiased content programs + external JSON/PNG plugin bridge.
 
 use crate::canvas::{render_error_card, render_notification_card, Canvas2x, FontBank, FontRole};
 use crate::settings::{app_root, user_plugins_dir, ProfilePage};
@@ -144,7 +144,10 @@ pub fn builtin_schemas() -> Vec<ProgramSchema> {
             author: "Lumasync Studio".into(),
             description: "显示封面和歌曲信息。播放器提供时间轴时可显示进度和同步歌词。".into(),
             refresh_interval: 0.25,
-            fields: vec![field("lyrics", "启用同步歌词（LRCLIB）", "bool", Value::Bool(true), "")],
+            fields: vec![
+                field("skip_idle", "无媒体时跳过", "bool", Value::Bool(false), ""),
+                field("lyrics", "启用同步歌词（LRCLIB）", "bool", Value::Bool(true), ""),
+            ],
             source: "内置 (Rust)".into(),
         },
         ProgramSchema {
@@ -243,6 +246,36 @@ pub fn builtin_schemas() -> Vec<ProgramSchema> {
                 field("title", "大标题", "text", Value::String("保持专注，享受创造".into()), ""),
                 field("subtitle", "副标题", "text", Value::String("Lumasync Studio · 工业极简桌面副屏".into()), ""),
                 field("accent", "强调色", "color", Value::String("#38d9ff".into()), ""),
+            ],
+            source: "内置 (Rust)".into(),
+        },
+        ProgramSchema {
+            type_id: "todos".into(),
+            name: "待办清单".into(),
+            category: "效率".into(),
+            version: "1.0".into(),
+            author: "Lumasync Studio".into(),
+            description: "所有方案共用本机清单，修改立即保存。".into(),
+            refresh_interval: 3600.,
+            fields: vec![
+                FieldDef { choices: vec!["1".into(), "2".into(), "3".into()], ..field("rows", "显示条数", "choice", Value::from("3"), "") },
+                field("progress", "显示完成进度", "bool", Value::Bool(true), ""),
+                field("skip_idle", "无待办时跳过", "bool", Value::Bool(false), ""),
+            ],
+            source: "内置 (Rust)".into(),
+        },
+        ProgramSchema {
+            type_id: "ai_status".into(),
+            name: "AI 工作状态".into(),
+            category: "效率".into(),
+            version: "1.0".into(),
+            author: "Lumasync Studio".into(),
+            description: "汇总 Codex、Gemini CLI 和 Antigravity 工作状态与用时。".into(),
+            refresh_interval: 60.,
+            fields: vec![
+                field("alerts", "请求授权时插播", "bool", Value::Bool(true), ""),
+                field("end_alerts", "本轮结束时插播", "bool", Value::Bool(true), ""),
+                field("skip_idle", "无活动会话时跳过", "bool", Value::Bool(false), ""),
             ],
             source: "内置 (Rust)".into(),
         },
@@ -383,6 +416,7 @@ struct ExtEntry {
 // Only skip frames whose entire visible input can be compared cheaply.
 #[derive(PartialEq)]
 pub struct FrameKey {
+    work: Option<crate::work::Card>,
     program: String,
     settings: Map<String, Value>,
     theme: String,
@@ -405,6 +439,7 @@ fn next_tick(now: NaiveDateTime, seconds: bool) -> Duration {
 }
 
 pub struct RenderContext {
+    pub work: crate::work::Work,
     pub fonts: Arc<FontBank>,
     pub system: Arc<SystemTelemetry>,
     pub weather: Arc<WeatherTelemetry>,
@@ -420,6 +455,7 @@ pub struct RenderContext {
 impl RenderContext {
     pub fn new(clock_font: String) -> Arc<Self> {
         let ctx = Arc::new(Self {
+            work: Default::default(),
             fonts: FontBank::load(),
             system: SystemTelemetry::start(),
             weather: WeatherTelemetry::new(),
@@ -526,7 +562,13 @@ impl RenderContext {
         let mut photo = None;
         let mut clock = None;
         let mut focus = None;
+        let mut work = None;
         let stable = match page.program.as_str() {
+            "todos" | "ai_status" => {
+                let rows = get_str(&page.settings, "rows", "3").parse::<usize>().unwrap_or(3).clamp(1, 3);
+                work = Some(self.work.card(page.program == "ai_status", rows, get_bool(&page.settings, "progress", true)));
+                true
+            }
             "gallery" => {
                 let path = get_str(&page.settings, "path", "demo_poster.png");
                 let interval = get_f64(&page.settings, "interval", 5.);
@@ -570,6 +612,7 @@ impl RenderContext {
             _ => false,
         };
         let key = stable.then(|| FrameKey {
+            work,
             program: page.program.clone(),
             settings: page.settings.clone(),
             theme: theme.id.clone(),
@@ -601,6 +644,7 @@ impl RenderContext {
             "countdown" => self.render_countdown(&page.settings, theme),
             "ticker" => self.render_ticker(&page.settings, theme),
             "custom_card" => self.render_custom_card(&page.settings, theme),
+            "todos" | "ai_status" => self.render_work(page.program == "ai_status", plan.key.as_ref().unwrap().work.as_ref().unwrap(), theme),
             "gallery" => self.render_gallery(&page.settings, theme, plan.photo.as_ref().unwrap()),
             other => self.render_external(other, &page.id, &page.settings, theme),
         }
@@ -1001,6 +1045,38 @@ impl RenderContext {
     }
 
     // ------------------------------------------------------------------ 7. Custom Card
+    fn render_work(&self, ai: bool, card: &crate::work::Card, theme: &ScreenTheme) -> Canvas2x {
+        use crate::work::Kind;
+        let mut c = Canvas2x::new(Arc::clone(&self.fonts));
+        c.fill_theme_bg(theme);
+        c.draw_badge(14., 10., if ai { "AI 工作台" } else { "待办清单" }, theme.accent_primary, theme.badge_fg_dark);
+        c.draw_text_right(412., 24., &card.meta, 12., FontRole::Bold, theme.text_secondary);
+        if card.rows.is_empty() {
+            c.draw_text_center(214., 86., card.empty, 20., FontRole::Bold, theme.text_primary);
+        }
+        let single = card.rows.len() == 1;
+        for (i, (title, label, kind)) in card.rows.iter().enumerate() {
+            let color = match kind {
+                Kind::Priority => Rgba::rgb(235, 129, 32),
+                Kind::Active => theme.accent_secondary,
+                Kind::Ended => theme.accent_ok,
+                _ => theme.text_muted,
+            };
+            let y = if single { 79. } else { 56. + i as f32 * 32. };
+            let size = if single { 22. } else { 16. };
+            c.fill_circle(20., y - size * 0.35, 4., color);
+            let width = if single || label.is_empty() { 376. } else if ai { 230. } else { 325. };
+            let line = c.fonts.ellipsize(title, size, FontRole::Bold, width);
+            c.draw_text(34., y, &line, size, FontRole::Bold, theme.text_primary);
+            if single {
+                c.draw_text(34., 110., label, 15., FontRole::Regular, theme.text_secondary);
+            } else {
+                c.draw_text_right(412., y, label, 13., FontRole::Regular, theme.text_secondary);
+            }
+        }
+        c
+    }
+
     fn render_custom_card(&self, s: &Map<String, Value>, theme: &ScreenTheme) -> Canvas2x {
         let mut c = Canvas2x::new(Arc::clone(&self.fonts));
         c.fill_theme_bg(theme);
@@ -1396,6 +1472,46 @@ mod tests {
         assert_eq!(next_tick(now, true), Duration::from_millis(108));
         assert_eq!(next_tick(now, false), Duration::from_millis(2108));
         assert_eq!(next_tick(now.with_second(0).unwrap().with_nanosecond(0).unwrap(), false), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn work_cards_render_populated_and_update_keys() {
+        let ctx = RenderContext::new("sans".into());
+        let theme = ScreenTheme::from_id("warm", "");
+        let mut page = ProfilePage { program: "todos".into(), ..Default::default() };
+        *ctx.work.todos.lock().unwrap() = Ok(Vec::new());
+        let empty = ctx.frame_key(&page, &theme);
+        *ctx.work.todos.lock().unwrap() = Ok(serde_json::from_value(serde_json::json!([
+            {"id":"a","title":"整理实验数据","done":false,"pinned":false},
+            {"id":"b","title":"完成论文第三章","done":false,"pinned":true},
+            {"id":"c","title":"检查小屏在长标题和不同主题下的显示效果，核对文字是否正确截断","done":false,"pinned":false},
+            {"id":"d","title":"更新软件","done":true,"pinned":false}
+        ])).unwrap());
+        assert!(empty != ctx.frame_key(&page, &theme));
+        use crate::work::Provider::*;
+        for (provider, payload) in [
+            (Codex, serde_json::json!({"session_id":"one","turn_id":"1","hook_event_name":"UserPromptSubmit","cwd":"灵驹"})),
+            (Gemini, serde_json::json!({"session_id":"two","hook_event_name":"Notification","notification_type":"ToolPermission","cwd":"实验数据"})),
+            (Antigravity, serde_json::json!({"conversationId":"three","hookEventName":"Stop","cwd":"文献整理"}))
+        ] {
+            let bytes = serde_json::to_vec(&payload).unwrap();
+            ctx.work.ai.lock().unwrap().receive(crate::work::parse(provider, &bytes).unwrap(), Instant::now());
+        }
+        for program in ["todos", "ai_status"] {
+            page.program = program.into();
+            let plan = ctx.prepare(&page, &theme);
+            assert_eq!(plan.key.as_ref().unwrap().work.as_ref().unwrap().rows.len(), 3);
+            assert!(plan.key == ctx.frame_key(&page, &theme));
+            let c = ctx.render_prepared(&page, &theme, &plan);
+            let rgb = c.to_rgb888();
+            let mut wire = vec![0; crate::protocol::RGB565_BYTES];
+            c.write_rgb565(&mut wire);
+            assert!(wire == crate::protocol::encode_rgb_to_rgb565(&rgb));
+            if let Some(dir) = std::env::var_os("STUDIO_SCREENSHOTS") {
+                image::RgbImage::from_raw(428, 140, rgb).unwrap()
+                    .save(std::path::Path::new(&dir).join(format!("{program}.png"))).unwrap();
+            }
+        }
     }
 
     #[test]

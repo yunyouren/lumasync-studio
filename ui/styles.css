@@ -789,3 +789,22 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--cyan); out
 #diagRows .warn, #diagError.warn { color: #ffbb82; }
 .diag-result { padding: 12px; border-radius: 9px; background: var(--surface-2); }
 .diag-result h4 { font-size: 12px; margin-bottom: 4px; font-weight: normal; }
+
+.work-panel { min-width: 0; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+.work-panel [hidden] { display: none; }
+.todo-entry, .todo-row { display: flex; align-items: center; gap: 6px; }
+.todo-entry input, .todo-title { min-width: 0; flex: 1; }
+.todo-row { padding: 4px 0; border-bottom: 1px solid var(--border); }
+.todo-row input { accent-color: var(--cyan); }
+.todo-row button { background: none; color: var(--text-2); font: inherit; padding: 4px; cursor: pointer; border: none; }
+.todo-row .todo-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; color: var(--text); }
+.todo-row .todo-pin { color: var(--orange); }
+.todo-row button:hover { color: var(--cyan); }
+.work-panel summary { cursor: pointer; color: var(--text-2); padding: 4px 0; }
+.work-panel details .todo-title { text-decoration: line-through; color: var(--text-2); }
+
+.ai-source { display: flex; gap: 8px; align-items: center; font-size: 12px; }
+.ai-source strong { flex: 1; font-weight: 600; }
+.ai-source span { color: var(--text-2); font-size: 11px; }
+.ai-source [data-config="configured"] { color: var(--green); }
+.ai-source .btn { padding: 5px 10px; }

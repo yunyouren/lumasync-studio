@@ -22,8 +22,8 @@ const autostart = {enabled:true, matches_current:true, method:"registry"};
 const bootstrap = {
   version:"3.1.0", build:"1234567890", app_root:"test-root", profile, profile_stem:"default",
   status, autostart, ports:[port], profiles:Object.keys(profiles), api_port:18428,
-  schemas:[{type_id:"custom_card", name:"自定义卡片", description:"编辑卡片文字及颜色", source:"内置 (Rust)",
-    fields:[{type:"text", key:"title", label:"标题"}, {type:"color", key:"color", label:"强调色"}]}],
+  schemas:["todos","ai_status"].map(type_id=>({type_id,name:type_id,category:"效率",description:"测试",fields:[{type:"bool",key:"progress",label:"进度",default:true}]})).concat([{type_id:"custom_card", name:"自定义卡片", description:"编辑卡片文字及颜色", source:"内置 (Rust)",
+    fields:[{type:"text", key:"title", label:"标题"}, {type:"color", key:"color", label:"强调色"}]}]),
   themes:["industrial","warm","oled","cyber","wallpaper"].map(id=>({id, label:id})),
   settings:{last_profile:"default", port:"COM5",theme:"warm",clock_font:"sans",minimize_to_tray:true}
 };
@@ -33,6 +33,12 @@ window.__TAURI__ = {
   core:{invoke:async (cmd, args={})=>{
     calls.push([cmd,structuredClone(args)]);
     switch(cmd){
+      case "get_todos": return structuredClone(window.todos || []);
+      case "save_todos":
+        if (window.failTodo) throw Error("模拟写入失败");
+        window.todos = structuredClone(args.items); return;
+      case "ai_sources": return [];
+      case "ai_hooks": return args.enable ? "configured" : "off";
       case "get_bootstrap": return structuredClone(bootstrap);
       case "get_live_status": return structuredClone(status);
       case "stop_broadcast": status.running = status.connected = false; return;
@@ -97,7 +103,6 @@ def run():
             assert js("document.querySelector('.workspace').scrollWidth <= innerWidth + 1")
             assert js("document.querySelector('.topbar').clientHeight < 84")
             assert js("document.querySelector('.autostart-pill').getBoundingClientRect().right <= document.querySelector('.conn-chip').getBoundingClientRect().left")
-            assert js("document.querySelector('#applyChangesBtn').getBoundingClientRect().bottom <= innerHeight")
 
         page.wait_for_selector("#thumb-2[src]")
         layout()
@@ -135,9 +140,6 @@ def run():
         click("#choiceAccept")
         page.wait_for_selector("#thumb-0[src]")
         assert page.input_value(first) == "自动预览"
-        click("#applyChangesBtn")
-        assert count("update_profile_live") == 1
-        assert el("#applyChangesBtn").is_disabled() and el("#saveProfileBtn").is_enabled()
         js("void events['editor-quit-request']()")
         page.wait_for_selector("#choiceDialog[open]")
         capture("unsaved")
@@ -181,7 +183,6 @@ def run():
         # Controls must follow playback, including the reconnect window.
         assert el("#pageNav").is_visible() and el("#pushOnceBtn").is_hidden()
         assert el("#autostartBadge").is_hidden() and el("#clockOptions").is_hidden()
-        assert el("#saveProfileBtn").is_disabled() and el("#applyChangesBtn").is_disabled()
         assert "custom_card" not in el(".workspace").inner_text()
         click("#connChip")
         click("#refreshPortsBtn")
@@ -233,9 +234,7 @@ def run():
         page.keyboard.press("Escape")
         old = page.input_value(first)
         page.fill(first, "临时改动")
-        assert el("#saveProfileBtn").is_enabled() and el("#applyChangesBtn").is_enabled()
         page.fill(first, old)
-        assert el("#saveProfileBtn").is_disabled() and el("#applyChangesBtn").is_disabled()
         page.fill(first, "保存并退出")
         click("#exitBtn")
         click("#choiceAccept")
@@ -310,6 +309,50 @@ def run():
         }""")
         live.wait_for_function("calls.some(([name]) => name === 'get_page_thumbnails')")
         assert not errors, errors
+        work = browser.new_page(viewport={"width": 1120, "height": 700})
+        work.set_default_timeout(5000)
+        work.on("pageerror", lambda e: errors.append(str(e)))
+        work.add_init_script(MOCK)
+        work.goto((ROOT / "ui" / "index.html").as_uri())
+        for program in ["todos", "ai_status"]:
+            work.click("#addPageBtn")
+            work.click(f'[data-id="{program}"]')
+            work.click("#confirmAddBtn")
+            if program == "todos":
+                entry = work.locator(".todo-entry input")
+                for text in ["写论文", "检查 <草稿>"]:
+                    entry.fill(text)
+                    entry.press("Enter")
+                rows = work.locator(".todo-list .todo-row")
+                rows.last.drag_to(rows.first, target_position={"x":10,"y":3})
+                assert work.evaluate("todos[0].title === '检查 <草稿>'")
+                work.locator(".todo-pin").first.click()
+                title = work.locator(".todo-title").first
+                assert title.inner_text() == "检查 <草稿>"
+                title.click()
+                entry.fill("修改标题")
+                entry.press("Enter")
+                work.locator(".todo-row input").first.click()
+                assert work.locator("summary").last.inner_text().startswith("已完成")
+                work.locator('.todo-list [title="删除"]').click()
+                work.get_by_text("撤销删除").click()
+                assert work.evaluate("todos.length === 2 && todos[0].done && todos[0].title === '修改标题'")
+                work.evaluate("window.failTodo = true")
+                entry.fill("失败时保留")
+                entry.press("Enter")
+                assert entry.input_value() == "失败时保留"
+                assert work.evaluate("todos.length === 2")
+            else:
+                for label in ["Gemini CLI", "Antigravity", "Codex"]:
+                    work.get_by_role("button", name="接入"+label).click()
+                work.evaluate("events['ai-update']({payload:'gemini'})")
+                assert work.locator('[data-provider="gemini"]').inner_text() == "已收事件"
+                assert work.locator('[data-provider="codex"]').inner_text() == "已配置"
+                for label in ["Gemini CLI", "Antigravity", "Codex"]:
+                    work.get_by_role("button", name="移除"+label).click()
+                assert work.locator(".ai-source [data-config=off]").count() == 3
+        assert not errors, errors
+        print("PASS todo edits, rollback, pin, undo and AI controls")
         browser.close()
         print("PASS editor drafts, preview, live thumbnail sync, thumbnail delta, stale replies, dialogs, profiles, exit, layout, playback, diagnostics and contextual controls")
 

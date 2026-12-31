@@ -169,7 +169,7 @@ fn query(detailed: bool) -> Result<serde_json::Value, String> {
     result
 }
 
-fn print_report(report: &serde_json::Value) -> Result<(), String> {
+pub fn print_report(report: &serde_json::Value) -> Result<(), String> {
     use std::io::Write;
     use windows::Win32::System::Console::{
         AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
@@ -182,8 +182,56 @@ fn print_report(report: &serde_json::Value) -> Result<(), String> {
     writeln!(std::io::stdout().lock(), "{report}").map_err(|e| e.to_string())
 }
 
+const AI: PCWSTR = w!("Local\\LumasyncStudio.AI");
+const AI_DATA: PCWSTR = w!("Local\\LumasyncStudio.AIData");
+const AI_ACK: PCWSTR = w!("Local\\LumasyncStudio.AIAck");
+const AI_LOCK: PCWSTR = w!("Local\\LumasyncStudio.AILock");
+
+// The hook only transfers sanitized metadata. Never start a GUI or wait on the UI thread.
+pub fn send_ai(msg: crate::work::Message) -> Result<(), String> {
+    use windows::Win32::Foundation::WAIT_ABANDONED;
+    use windows::Win32::System::Threading::{ReleaseMutex, ResetEvent, WaitForSingleObject};
+    let dest = open(AI).map_err(|e| e.to_string())?;
+    let lock = unsafe {
+        OwnedHandle::from_raw_handle(CreateMutexW(None, false, AI_LOCK).map_err(|e| e.to_string())?.0)
+    };
+    let h = HANDLE(lock.as_raw_handle());
+    let wait = unsafe { WaitForSingleObject(h, 350) };
+    if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED { return Err("busy".into()); }
+    let result = (|| {
+        let ack = event(AI_ACK).map_err(|e| e.to_string())?;
+        let handle = HANDLE(ack.as_raw_handle());
+        unsafe { ResetEvent(handle) }.map_err(|e| e.to_string())?;
+        let map = mapping(AI_DATA).map_err(|e| e.to_string())?;
+        let mut buf = [0; CAPACITY];
+        serde_json::to_writer(&mut buf[..], &msg).map_err(|e| e.to_string())?;
+        transfer(&map, &mut buf, true)?;
+        unsafe {
+            SetEvent(HANDLE(dest.as_raw_handle())).map_err(|e| e.to_string())?;
+            WaitForSingleObject(handle, 350);
+        }
+        Ok(())
+    })();
+    unsafe { let _ = ReleaseMutex(h); }
+    result
+}
+
+fn read_ai(app: &AppHandle) {
+    let mut buf = [0; CAPACITY];
+    if let Ok(map) = mapping(AI_DATA) {
+        if transfer(&map, &mut buf, false).is_err() { return; }
+    }
+    if let Ok(ack) = open(AI_ACK) {
+        unsafe { let _ = SetEvent(HANDLE(ack.as_raw_handle())); }
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    if let Ok(msg) = serde_json::from_slice(&buf[..end]) {
+        crate::receive_ai(app, msg);
+    }
+}
+
 pub fn listen(app: AppHandle) -> windows::core::Result<()> {
-    let events = [event(SHOW)?, event(QUIT)?, event(STATUS)?, event(DIAGNOSE)?];
+    let events = [event(SHOW)?, event(QUIT)?, event(STATUS)?, event(DIAGNOSE)?, event(AI)?];
     std::thread::spawn(move || {
         let handles = events.each_ref().map(|e| HANDLE(e.as_raw_handle()));
         loop {
@@ -191,6 +239,10 @@ pub fn listen(app: AppHandle) -> windows::core::Result<()> {
             if index >= WAIT_OBJECT_0.0 + handles.len() as u32 {
                 log_startup_error("等待窗口控制命令失败");
                 break;
+            }
+            if index == WAIT_OBJECT_0.0 + 4 {
+                read_ai(&app);
+                continue;
             }
             let ui = app.clone();
             if app

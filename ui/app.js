@@ -37,11 +37,11 @@ let savedProfile, appliedProfile;
 function setDirty(flag, unapplied = state.unapplied) {
   const changed = state.dirty !== flag;
   state.dirty = flag;
-  state.unapplied = flag && unapplied;
+  state.unapplied = false;
   $("dirtyBadge").classList.toggle("hidden", !flag);
   $("dirtyBadge").textContent = state.unapplied ? "● 草稿未应用" : "● 已应用，未保存";
   $("saveProfileBtn").disabled = !flag;
-  $("applyChangesBtn").disabled = !state.unapplied;
+
   if (changed) invoke("set_editor_dirty", { dirty: flag }).catch((err) => setStatus(String(err), true));
   if (!flag) clearTimeout(editTimer);
   try {
@@ -500,6 +500,150 @@ function escapeHtml(s) {
 
 let originalSettings;
 
+function refreshWork(program) {
+  for (const pg of state.profile.pages) {
+    if (pg.program === program) thumbnails.delete(pg.id);
+  }
+  if (currentPage()?.program === program) tickPreview();
+  refreshThumbnails();
+}
+
+async function renderWorkPanel(form, program) {
+  const box = document.createElement("section");
+  box.className = "field work-panel";
+  form.append(box);
+  box.oninput = box.oncompositionend = (e) => e.stopPropagation();
+  try {
+    if (program === "ai_status") {
+      const providers = [
+        ["codex", "Codex", "在 Codex 设置 → Hooks 中审核并信任，再开启新会话。"],
+        ["gemini", "Gemini CLI", "重新启动 Gemini CLI 后生效。"],
+        ["antigravity", "Antigravity", "在 Antigravity 的 Hooks 中核对，必要时重启应用。"],
+      ];
+      const hint = document.createElement("small");
+      hint.textContent = "接入会修改当前用户的全局 Hooks，显示项目目录名，不保存对话。";
+      const received = new Set(await invoke("ai_sources"));
+      for (const [provider, label, help] of providers) {
+        const row = document.createElement("div");
+        row.className = "ai-source";
+        row.innerHTML = '<strong></strong><span></span><button class="btn btn-subtle" disabled>接入</button>';
+        const [name, status, button] = row.children;
+        name.textContent = label;
+        status.dataset.provider = provider;
+        box.append(row);
+        let config;
+        async function sync(enable) {
+          button.disabled = true;
+          try {
+            config = await invoke("ai_hooks", { provider, enable });
+            const configured = config !== "off";
+            button.textContent = configured ? "移除" : "接入";
+            button.setAttribute("aria-label", button.textContent + label);
+            status.textContent = {disabled:"已禁用", partial:"配置不全", off:"未接入",
+              configured:received.has(provider) ? "已收事件" : "已配置"}[config];
+            status.dataset.config = config;
+            row.title = help;
+            if (enable !== null) hint.textContent = enable ? help : "已移除该接入。现有会话可能需要重启后生效。";
+          } catch (err) {
+            status.textContent = "配置异常";
+            hint.textContent = String(err);
+          } finally { button.disabled = !config; }
+        }
+        button.onclick = () => sync(config === "off");
+        await sync(null);
+      }
+      box.append(hint);
+      return;
+    }
+    let items = await invoke("get_todos");
+    let editing = null, undo = null, dragging = null, busy = false;
+    box.innerHTML = '<div class="todo-entry"><input class="text-input" maxlength="120" placeholder="添加待办，回车确认" aria-label="待办标题"><button class="btn btn-subtle">添加</button></div><div class="todo-list"></div><details><summary></summary><div></div></details><button class="btn btn-ghost" hidden>撤销删除</button><small>所有方案共用 · 修改立即保存并同步</small>';
+    const input = box.querySelector("input");
+    const submit = box.querySelector("button");
+    const restore = box.querySelector("button[hidden]");
+    const details = box.querySelector("details");
+    const list = box.querySelector(".todo-list");
+    const history = details.querySelector("div");
+    function reset() {
+      editing = null;
+      input.value = "";
+      submit.textContent = "添加";
+    }
+    async function save(next, deleted = null) {
+      if (busy) return false;
+      busy = true;
+      box.inert = true;
+      try {
+        await invoke("save_todos", {items:next});
+        if (editing && !next.some(item => item.id === editing)) reset();
+        undo = deleted;
+        items = next;
+        refreshWork("todos");
+        return true;
+      } catch (err) { setStatus(String(err), true); return false; }
+      finally { busy = box.inert = false; draw(); }
+    }
+    submit.onclick = async () => {
+      const title = input.value.trim();
+      if (!title || busy) return;
+      const next = editing ? items.map(i => i.id === editing ? {...i,title} : i)
+        : [...items, {id:crypto.randomUUID(), title, done:false, pinned:false}];
+      if (await save(next)) reset();
+      input.focus();
+    };
+    input.onkeydown = e => {
+      if (e.isComposing) return;
+      if (e.key === "Enter") submit.click();
+      if (e.key === "Escape") reset();
+    };
+    restore.onclick = () => undo && save(undo);
+    function draw() {
+      list.replaceChildren();
+      history.replaceChildren();
+      restore.hidden = !undo;
+      for (const item of [...items].sort((a,b) => Number(b.pinned)-Number(a.pinned))) {
+        const row = document.createElement("div");
+        row.className = "todo-row";
+        row.innerHTML = '<input type="checkbox" aria-label="完成"><button class="todo-title"></button><button class="todo-pin"></button><button title="删除" aria-label="删除">×</button>';
+        const [check, title, pin, del] = row.children;
+        const toggle = key => save(items.map(i => i === item ? {...i,[key]:!i[key]} : i));
+        check.checked = item.done;
+        check.onchange = () => toggle("done");
+        title.textContent = item.title;
+        title.title = item.title + " · 点击编辑，拖动排序";
+        title.onclick = () => {
+          editing = item.id;
+          input.value = item.title;
+          submit.textContent = "确认";
+          input.select();
+        };
+        pin.textContent = item.pinned ? "★" : "☆";
+        pin.title = item.pinned ? "取消置顶" : "置顶";
+        pin.hidden = item.done;
+        pin.onclick = () => toggle("pinned");
+        del.onclick = () => save(items.filter(i => i !== item), items);
+        row.draggable = !item.done;
+        row.ondragstart = e => { dragging = item; e.dataTransfer.setData("text/plain", item.id); };
+        row.ondragend = () => { dragging = null; };
+        row.ondragover = e => { if (dragging && !item.done) e.preventDefault(); };
+        row.ondrop = e => {
+          e.preventDefault();
+          if (!dragging || dragging === item || item.done) return;
+          const next = items.filter(i => i !== dragging);
+          const rect = row.getBoundingClientRect();
+          next.splice(next.indexOf(item) + Number(e.clientY > rect.top + rect.height/2), 0, {...dragging,pinned:item.pinned});
+          dragging = null;
+          save(next);
+        };
+        (item.done ? history : list).append(row);
+      }
+      details.hidden = !history.childElementCount;
+      details.querySelector("summary").textContent = "已完成 (" + history.childElementCount + ")";
+    }
+    draw();
+  } catch (err) { box.textContent = String(err); }
+}
+
 function renderInspector() {
   const pg = currentPage();
   const form = $("inspectorForm");
@@ -518,13 +662,15 @@ function renderInspector() {
   $("pageEnabledInput").checked = pg.enabled !== false;
   $("focusBar").classList.toggle("hidden", pg.program !== "focus_timer");
 
+  if (["todos", "ai_status"].includes(pg.program)) renderWorkPanel(form, pg.program);
   if (!schema || !schema.fields.length) {
     form.innerHTML = `<div class="mono-meta">此内容程序无额外可配置字段。</div>`;
     return;
   }
 
   for (const f of schema.fields) {
-    const val = pg.settings && f.key in pg.settings ? pg.settings[f.key] : f.default;
+    const fallback = pg.program === "ai_status" && f.key === "end_alerts" ? pg.settings?.alerts ?? true : f.default;
+    const val = pg.settings && f.key in pg.settings ? pg.settings[f.key] : fallback;
     const fieldEl = document.createElement("div");
     fieldEl.className = "field";
 
@@ -631,26 +777,9 @@ function collectInspectorIntoCurrent() {
       else if (f.type === "int") pg.settings[f.key] = Math.round(Number(el.value) || 0);
       else if (f.type === "float") pg.settings[f.key] = Number(el.value) || 0;
       else pg.settings[f.key] = el.value;
-      if (originalSettings && !(f.key in originalSettings) && pg.settings[f.key] === f.default) delete pg.settings[f.key];
+      const implicit = pg.program === "ai_status" && f.key === "end_alerts" ? pg.settings.alerts ?? true : f.default;
+      if (originalSettings && !(f.key in originalSettings) && pg.settings[f.key] === implicit) delete pg.settings[f.key];
     }
-  }
-}
-
-async function applyChanges() {
-  collectInspectorIntoCurrent();
-  clearTimeout(editTimer);
-  try {
-    const sent = JSON.stringify(state.profile);
-    await invoke("update_profile_live", { profile: state.profile });
-    appliedProfile = sent;
-    refreshDraftState();
-    renderPlaylist();
-    refreshThumbnails();
-    tickPreview();
-    setStatus("就绪");
-  } catch (err) {
-    setDirty(true, true);
-    setStatus("应用失败 · " + (err?.message || err), true);
   }
 }
 
@@ -664,7 +793,7 @@ function applyBrightnessPreviewFilter() {
 
 const thumbnails = new Map();
 const dynamicPrograms = new Set([
-  "now_playing", "system_monitor", "clock_weather", "focus_timer", "countdown", "gallery", "ticker",
+  "ai_status", "now_playing", "system_monitor", "clock_weather", "focus_timer", "countdown", "gallery", "ticker",
 ]);
 const thumbnailInterval = 2500;
 
@@ -715,7 +844,7 @@ async function refreshThumbnails(tick = false) {
         return;
       }
       item.pending = false;
-      item.next = performance.now() + thumbnailInterval;
+      item.next = performance.now() + (state.profile.pages[index].program === "ai_status" ? 60000 : thumbnailInterval);
       const img = $("thumb-" + index);
       if (img && item.url !== urls[i]) img.src = urls[i];
       item.url = urls[i];
@@ -763,7 +892,7 @@ async function tickPreview() {
     if (img && previewUrl && (res.data_url || cached?.pending || cached?.url !== previewUrl || !img.hasAttribute("src"))) {
       img.src = previewUrl;
       thumbnails.set(pg.id, {
-        key: thumbnailKey(pg), url: previewUrl, next: performance.now() + thumbnailInterval,
+        key: thumbnailKey(pg), url: previewUrl, next: performance.now() + (pg.program === "ai_status" ? 60000 : thumbnailInterval),
       });
     }
     $("ambientGlow").style.background = res.accent;
@@ -984,6 +1113,12 @@ function wireEvents() {
   inspector.addEventListener("input", captureEdit);
   inspector.addEventListener("compositionend", captureEdit);
   window.__TAURI__.event?.listen("editor-quit-request", requestQuit);
+  window.__TAURI__.event?.listen("ai-update", ({payload}) => {
+    for (const status of document.querySelectorAll(".ai-source [data-config='configured']")) {
+      if (status.dataset.provider === payload) status.textContent = "已收事件";
+    }
+    refreshWork("ai_status");
+  });
 
   $("rescanBtn").onclick = async () => {
     let res;
@@ -1058,21 +1193,12 @@ function wireEvents() {
     await liveStructure("已删除页面");
   };
 
-  $("applyChangesBtn").onclick = applyChanges;
 
   $("toggleRunBtn").onclick = async () => {
     if (state.status.running) {
       await invoke("stop_broadcast");
       await pollStatus();
     } else {
-      if (state.unapplied) {
-        const choice = await choose("将草稿应用到轮播？", "选择小屏要播放的内容。", "应用并启动", "使用上次已应用内容");
-        if (choice === "cancel") return;
-        if (choice === "accept") {
-          await applyChanges();
-          if (state.unapplied) return;
-        }
-      }
       await invoke("start_broadcast", { port: state.settings.port || null });
       await pollStatus();
     }
