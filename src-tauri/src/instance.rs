@@ -1,5 +1,5 @@
 //! Session-local controls. No HTTP listener or polling while the app is idle.
-use crate::{log_startup_error, quit_studio, show_or_create_main_window, AppState};
+use crate::{log_startup_error, request_user_quit, show_or_create_main_window, AppState};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -169,6 +169,15 @@ fn query(detailed: bool) -> Result<serde_json::Value, String> {
     result
 }
 
+// Preserve fast focus for repeated launches, but never silently switch to a
+// different installation with its own settings and profiles.
+pub fn other_running_copy() -> Option<String> {
+    let current = std::env::current_exe().ok()?;
+    let report = query(false).ok()?;
+    let running = report.get("exe")?.as_str()?;
+    (!current.to_string_lossy().eq_ignore_ascii_case(running)).then(|| running.to_owned())
+}
+
 pub fn print_report(report: &serde_json::Value) -> Result<(), String> {
     use std::io::Write;
     use windows::Win32::System::Console::{
@@ -256,7 +265,7 @@ pub fn listen(app: AppHandle) -> windows::core::Result<()> {
                             let _ = show_or_create_main_window(&ui);
                         }
                     } else if index == WAIT_OBJECT_0.0 + 1 {
-                        quit_studio(ui);
+                        request_user_quit(&ui);
                     } else if let Err(e) = reply(&ui, index == WAIT_OBJECT_0.0 + 3) {
                         log_startup_error(&format!("状态查询失败：{e}"));
                     }
@@ -304,7 +313,9 @@ pub fn parse(args: &[String]) -> Result<Option<Control>, String> {
 }
 
 pub fn run(control: Control) -> Result<(), String> {
-    let running = || acquire().map(|h| h.is_none()).map_err(|e| e.to_string());
+    let running = || acquire().map(|h| h.is_none()).map_err(|e| {
+        format!("无法访问当前会话的程序实例 · {e}\n{}", crate::portable::LOCATION_HINT)
+    });
     if matches!(control, Control::Status | Control::Diagnose) {
         let detailed = control == Control::Diagnose;
         let report = if running()? {

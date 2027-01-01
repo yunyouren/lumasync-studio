@@ -4,22 +4,48 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
-pub fn app_root() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            // During `cargo test` or `target/release`, prefer workspace root when profiles/ exists nearby.
-            if dir.join("profiles").is_dir() {
-                return dir.to_path_buf();
+pub fn program_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(resolve_program_dir).clone()
+}
+
+fn resolve_program_dir() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    // Only Cargo's own development output may look up the project tree.
+    // A partially extracted copy must never adopt unrelated parent profiles.
+    if !dir.join("profiles").is_dir() && exe.file_name().is_some_and(|x| x == "lumasync-studio.exe") {
+        if let Some(target) = dir.parent().filter(|p| p.ends_with("src-tauri/target")) {
+            if let Some(root) = target.parent().and_then(Path::parent) {
+                if root.join("profiles").is_dir() { return root.to_owned(); }
             }
-            if let Some(p) = dir.parent().and_then(|d| d.parent()).and_then(|d| d.parent()) {
-                if p.join("profiles").is_dir() {
-                    return p.to_path_buf();
-                }
-            }
-            return dir.to_path_buf();
         }
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    dir.to_owned()
+}
+
+pub fn app_root() -> PathBuf {
+    // Keep a stable destination if a removable drive is temporarily unavailable.
+    // Recheck the marker on the next launch, never during rendering or saving.
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = program_dir();
+        let data = dir.join("data");
+        if data.is_dir() { data } else { dir }
+    }).clone()
+}
+
+pub fn media_path(raw: &str) -> PathBuf {
+    let raw = raw.trim();
+    if raw == "demo_poster.png" { program_dir().join(raw) }
+    else { app_root().join(raw) }
+}
+
+pub fn relative_path(root: &Path, path: &Path) -> String {
+    match path.strip_prefix(root) {
+        Ok(p) if !p.as_os_str().is_empty() => p.to_string_lossy().replace('\\', "/"),
+        _ => path.to_string_lossy().into_owned(),
+    }
 }
 
 pub fn profiles_dir() -> PathBuf {
@@ -152,7 +178,7 @@ impl AppSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ProfilePage {
     pub id: String,
@@ -176,7 +202,7 @@ impl Default for ProfilePage {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Profile {
     pub version: u32,
@@ -255,9 +281,8 @@ impl Profile {
             if p.id.trim().is_empty() {
                 p.id = format!("page_{i}");
             }
-            if !p.duration.is_finite() || p.duration < 0.5 {
-                p.duration = 0.5;
-            }
+            p.duration = if p.duration.is_finite() { p.duration.clamp(0.5, 86400.) } else { 0.5 };
+            crate::programs::normalize_fields(p);
             if p.name.trim().is_empty() {
                 p.name = p.program.clone();
             }
@@ -269,7 +294,7 @@ impl Profile {
         Self::load_from(&profiles_dir(), stem)
     }
 
-    fn load_from(dir: &Path, stem: &str) -> Result<Self, String> {
+    pub(crate) fn load_from(dir: &Path, stem: &str) -> Result<Self, String> {
         validate_profile_stem(stem)?;
         let path = dir.join(format!("{stem}.json"));
         let text = std::fs::read_to_string(&path)
@@ -298,15 +323,23 @@ impl Profile {
                 return Err(format!("写入新方案失败: {e}"));
             }
         } else {
-            let tmp = path.with_extension("json.tmp");
-            std::fs::write(&tmp, json).map_err(|e| format!("写入方案失败: {e}"))?;
-            std::fs::rename(&tmp, &path).map_err(|e| format!("保存方案失败: {e}"))?;
+            // Stage beside the original so the replacement stays on one volume.
+            // A sharing violation must leave the original intact and retryable.
+            let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
+                .map_err(|e| format!("无法创建方案临时文件 · {e}"))?;
+            let result = file.write_all(&json).and_then(|_| file.sync_all());
+            drop(file);
+            if let Err(e) = result.and_then(|_| std::fs::rename(&tmp, &path)) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("保存方案「{stem}」失败 · {e}"));
+            }
         }
         Ok(clean)
     }
 }
 
-fn validate_profile_stem(stem: &str) -> Result<(), String> {
+pub(crate) fn validate_profile_stem(stem: &str) -> Result<(), String> {
     let base = stem.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     let device = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || ["COM", "LPT"].iter().any(|prefix|
@@ -421,6 +454,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn page_limits_apply_on_import_and_save() {
+        let mut profile = Profile::default();
+        for (program, key, raw, expected) in [
+            ("focus_timer", "focus_minutes", "-15", 1.),
+            ("focus_timer", "focus_minutes", "1e200", 240.),
+            ("focus_timer", "break_minutes", "-2", 0.),
+            ("focus_timer", "break_minutes", "NaN", 5.),
+            ("ticker", "size", "4", 18.),
+            ("ticker", "size", "42.6", 43.),
+            ("ticker", "speed", "999", 160.),
+            ("gallery", "interval", "999", 120.),
+        ] {
+            let p = &mut profile.pages[0];
+            p.program = program.into();
+            p.duration = 100000.;
+            p.settings.insert(key.into(), raw.into());
+            profile = profile.normalize();
+            assert_eq!(profile.pages[0].settings[key].as_f64(), Some(expected));
+            assert_eq!(profile.pages[0].duration, 86400.);
+        }
+    }
+
+    #[test]
     fn settings_normalize_and_roundtrip() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -490,6 +546,28 @@ mod tests {
         assert!(!dir.join("回滚.json").exists());
         assert_eq!(s.last_profile, "default");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn autosave_retries_after_sharing_violation_without_truncating_original() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::current_exe().unwrap().parent().unwrap().join(format!("studio-save-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut p = Profile::default();
+        p.save_to(&dir, "工作", true).unwrap();
+        let path = dir.join("工作.json");
+        let original = std::fs::read(&path).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        p.pages[0].name = "最新的修改".into();
+        assert!(p.save_to(&dir, "工作", false).is_err());
+        drop(lock);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        p.save_to(&dir, "工作", false).unwrap();
+        assert_eq!(Profile::load_from(&dir, "工作").unwrap(), p);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

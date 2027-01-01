@@ -763,6 +763,7 @@ impl Canvas2x {
     }
 
     pub fn draw_badge(&mut self, x: f32, y: f32, text: &str, fill: Rgba, fg: Rgba) -> f32 {
+        let fg = fill.badge_text(fg);
         let tw = self.fonts.measure(text, 9.5, FontRole::Display);
         let bw = tw + 16.0;
         self.fill_rounded_rect(x, y, bw, 18.0, 4.5, fill);
@@ -1170,18 +1171,13 @@ pub fn render_notification_card(
     c.fill_theme_bg(theme);
     let accent = parse_hex_color(accent_hex, theme.accent_secondary);
     c.fill_rect(0.0, 0.0, 6.0, 140.0, accent);
-    let luma = 0.299 * accent.0 as f32 + 0.587 * accent.1 as f32 + 0.114 * accent.2 as f32;
-    let badge_fg = if luma > 140.0 {
-        Rgba::rgb(12, 14, 18)
-    } else {
-        Rgba::rgb(248, 250, 254)
-    };
     let badge_text = if badge.trim().is_empty() {
         "NOTIFY".to_string()
     } else {
         badge.trim().to_uppercase()
     };
-    c.draw_badge(18.0, 13.0, &badge_text, accent, badge_fg);
+    let badge_text = c.fonts.ellipsize(&badge_text, 9.5, FontRole::Display, 280.);
+    c.draw_badge(18.0, 13.0, &badge_text, accent, theme.badge_fg_dark);
     let ts = chrono::Local::now().format("%H:%M:%S").to_string();
     c.draw_text_right(412.0, 26.0, &ts, 11.0, FontRole::Mono, theme.text_muted);
 

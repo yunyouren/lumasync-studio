@@ -25,18 +25,13 @@
         <div class="control-group">
           <span class="group-label">方案</span>
           <select id="profileSelect" class="select-input"></select>
-          <button id="saveProfileBtn" disabled class="btn btn-ghost" title="保存方案并应用到轮播 (Ctrl+S)">保存方案</button>
-          <button id="saveAsBtn" class="btn btn-ghost" title="另存副本、重命名或删除方案">管理</button>
         </div>
-
-        <button id="openSettingsBtn" class="btn btn-ghost" title="托盘、护屏与本地 API 设置">⚙ 设置</button>
-
-        <label class="autostart-pill" title="登录 Windows 时启动">
-          <input id="autostartToggle" type="checkbox" />
-          <span class="pill-switch"></span>
-          <span class="pill-label">开机自启</span>
-          <span id="autostartBadge" class="pill-state hidden"></span>
-        </label>
+        <button id="undoBtn" class="btn btn-ghost" title="撤销上一次方案编辑 (Ctrl+Z)" disabled>↶ 撤销</button>
+        <span id="saveState" role="status" aria-live="polite" data-state="saved">已保存</span>
+        <button id="deferredBtn" class="btn btn-subtle hidden">暂存草稿</button>
+        <button id="retryBtn" class="btn btn-subtle hidden">重试</button>
+        <div class="spacer"></div>
+        <button id="openSettingsBtn" class="btn btn-ghost" title="启动、托盘、护屏与 AI 接入">设置<span id="settingsWarning" class="hidden" title="开机自启需检查"> · 自启异常</span></button>
       </div>
 
       <details id="connection">
@@ -64,6 +59,11 @@
       </button>
     </header>
 
+    <div id="saveFailure" class="save-failure hidden" role="alert">
+      <span id="saveError"></span>
+      <button id="saveCopyBtn" class="btn btn-subtle">另存副本</button>
+    </div>
+
     <!-- Main 3-column workspace -->
     <main class="workspace">
       <!-- Left: Card Playlist -->
@@ -86,12 +86,13 @@
       <!-- Center: Hardware Preview & Transport -->
       <section class="stage">
         <div class="stage-head">
-          <div class="stage-title">
-            <h2>编辑预览</h2>
+          <div id="previewMode" class="segmented" role="group" aria-label="预览模式">
+            <button id="editPreviewBtn" class="seg-btn active" aria-pressed="true">编辑预览</button>
+            <button id="followBtn" class="seg-btn" aria-pressed="false">跟随轮播</button>
           </div>
           <div class="quick-pills">
             <span class="pill-group-label">主题</span>
-            <div id="themePills" class="segmented"></div>
+            <div id="themePills" class="segmented" role="group" aria-label="小屏主题"></div>
           </div>
         </div>
 
@@ -100,11 +101,11 @@
           <div class="ambient-glow" id="ambientGlow"></div>
           <div class="hardware-bezel">
             <div class="bezel-top">
-              <span class="bezel-brand">LUMASYNC · D10</span>
+              <span id="previewTitle"></span><span class="bezel-brand">D10</span>
             </div>
             <div class="screen-glass">
               <img id="previewImg" alt="编辑预览" />
-              <div class="screen-sheen"></div>
+              <span id="previewEmpty" class="hidden"></span>
             </div>
             <div class="bezel-bottom">
               <span class="bezel-led" id="bezelLed"></span>
@@ -125,7 +126,7 @@
         <div class="transport-deck">
           <div class="transport-row">
             <button id="toggleRunBtn" disabled class="btn btn-primary btn-lg">▶ 开始轮播</button>
-            <button id="pushOnceBtn" class="btn btn-cyan hidden">单页上屏</button>
+            <button id="pushOnceBtn" class="btn btn-accent hidden">单页上屏</button>
             <div id="pageNav" class="nav-cluster hidden">
               <button id="prevPageBtn" class="btn btn-subtle">⏮ 上一页</button>
               <button id="nextPageBtn" class="btn btn-subtle">⏭ 下一页</button>
@@ -133,10 +134,9 @@
             </div>
 
             <div class="brightness-cluster">
-              <span class="group-label">亮度</span>
+              <label for="brightnessSlider" class="group-label">亮度</label>
               <input id="brightnessSlider" type="range" min="0" max="100" value="100" class="range-slider" />
               <span id="brightnessValue" class="mono-pill">100%</span>
-              <button id="applyBrightnessBtn" class="btn btn-subtle">应用</button>
             </div>
           </div>
         </div>
@@ -158,8 +158,8 @@
               <input id="pageNameInput" type="text" class="text-input" />
             </label>
             <label class="field narrow">
-              <span>停留(秒)</span>
-              <input id="pageDurationInput" type="number" min="0.5" step="0.5" class="text-input" />
+              <span>停留秒数</span>
+              <input id="pageDurationInput" type="number" min="0.5" max="86400" step="any" class="text-input" />
             </label>
           </div>
           <label class="switch-row">
@@ -186,9 +186,8 @@
 
     <!-- Bottom Status Bar -->
     <footer class="statusbar">
-      <div id="statusMsg" class="status-msg">就绪</div>
+      <div id="statusMsg" class="status-msg" role="status">就绪</div>
       <div class="status-right">
-        <span id="dirtyBadge" role="status" class="dirty-badge hidden">● 未保存更改</span>
         <span id="statsText" class="mono-meta"></span>
         <button class="diag-open" id="diagnoseBtn" type="button">启动诊断</button>
       </div>
@@ -196,119 +195,152 @@
   </div>
 
   <!-- Add Program Catalog Modal -->
-  <div id="addModal" class="modal-backdrop hidden">
-    <div class="modal modal-lg">
-      <div class="modal-head">
-        <div>
-          <h3>添加内容</h3>
-        </div>
-        <button data-close="addModal" class="btn btn-ghost btn-icon">✕</button>
+  <dialog id="addModal" class="modal studio-dialog modal-lg" aria-label="添加内容">
+    <div class="modal-head">
+      <div>
+        <h3>添加内容</h3>
       </div>
-      <div class="catalog-body">
-        <div id="catalogList" class="catalog-list"></div>
-        <div id="catalogDetail" class="catalog-detail"></div>
-      </div>
-      <div class="modal-foot">
-        <button data-close="addModal" class="btn btn-ghost">取消</button>
-        <button id="confirmAddBtn" class="btn btn-accent">添加到播放列表</button>
-      </div>
+      <button data-dismiss aria-label="关闭" class="btn btn-ghost btn-icon">✕</button>
     </div>
-  </div>
+    <div class="catalog-body">
+      <div id="catalogList" class="catalog-list"></div>
+      <div id="catalogDetail" class="catalog-detail"></div>
+    </div>
+    <div class="modal-foot">
+      <button data-dismiss class="btn btn-ghost">取消</button>
+      <button id="confirmAddBtn" class="btn btn-accent">添加到播放列表</button>
+    </div>
+  </dialog>
 
   <!-- Settings Modal -->
-  <div id="settingsModal" class="modal-backdrop hidden">
-    <div class="modal">
-      <div class="modal-head">
-        <div>
-          <h3>偏好设置</h3>
-        </div>
-        <button data-close="settingsModal" class="btn btn-ghost btn-icon">✕</button>
+  <dialog id="settingsModal" class="modal studio-dialog" aria-label="偏好设置">
+    <div class="modal-head">
+      <div>
+        <h3>偏好设置</h3>
       </div>
-      <div class="settings-body">
-        <div class="settings-section">
-          <h4>启动与系统托盘</h4>
-          <label class="switch-row"><input id="setMinTray" type="checkbox" /><span class="pill-switch"></span><span>关闭窗口后继续轮播，双击程序可重新打开</span></label>
-          <label class="switch-row"><input id="setStartMin" type="checkbox" /><span class="pill-switch"></span><span>开机自启时静默隐藏到托盘</span></label>
-          <label class="switch-row"><input id="setAutoBroadcast" type="checkbox" /><span class="pill-switch"></span><span>开机自启时自动开始轮播</span></label>
+      <button data-dismiss aria-label="关闭" class="btn btn-ghost btn-icon">✕</button>
+    </div>
+    <div class="settings-body">
+      <div class="settings-section">
+        <h4>启动与系统托盘</h4>
+        <label class="switch-row">
+          <input id="autostartToggle" type="checkbox" />
+          <span class="pill-switch"></span><span>开机自启</span>
+          <span id="autostartBadge" class="pill-state hidden"></span>
+        </label>
+        <div class="startup-hint">
+          <button id="rebindStartupBtn" type="button" class="btn btn-subtle hidden">重新绑定自启</button>
+          <p id="autostartHint" class="setting-hint">开关立即生效</p>
         </div>
+        <label class="switch-row"><input id="setMinTray" type="checkbox" /><span class="pill-switch"></span><span>关闭窗口后继续轮播，双击程序可重新打开</span></label>
+        <label class="switch-row"><input id="setStartMin" type="checkbox" /><span class="pill-switch"></span><span>开机自启时静默隐藏到托盘</span></label>
+        <label class="switch-row"><input id="setAutoBroadcast" type="checkbox" /><span class="pill-switch"></span><span>开机自启时自动开始轮播</span></label>
+      </div>
 
-        <div class="settings-section">
-          <h4>锁屏与夜间护屏</h4>
-          <label class="switch-row"><input id="setFollowDisplay" type="checkbox" /><span class="pill-switch"></span><span>轮播时跟随 Windows 显示器熄屏和唤醒</span></label>
-          <label class="switch-row"><input id="setLockDim" type="checkbox" /><span class="pill-switch"></span><span>Windows 锁屏时自动保护小屏</span></label>
-          <div class="inline-fields">
-            <label>动作 <select id="setLockAction" class="select-input select-sm"><option value="blank">熄屏</option><option value="dim">降亮</option></select></label>
-            <label>降亮 % <input id="setLockBright" type="number" min="0" max="100" class="text-input num-sm" /></label>
-          </div>
-          <div class="inline-fields">
-            <label>空闲降亮(分钟,0关) <input id="setIdleMin" type="number" min="0" max="1440" class="text-input num-sm" /></label>
-            <label>亮度 % <input id="setIdleBright" type="number" min="0" max="100" class="text-input num-sm" /></label>
-          </div>
-          <label class="switch-row"><input id="setNightEnabled" type="checkbox" /><span class="pill-switch"></span><span>启用夜间定时降亮</span></label>
-          <div class="inline-fields">
-            <label>开始 <input id="setNightStart" type="text" class="text-input num-sm" placeholder="23:00" /></label>
-            <label>结束 <input id="setNightEnd" type="text" class="text-input num-sm" placeholder="07:00" /></label>
-            <label>亮度 % <input id="setNightBright" type="number" min="0" max="100" class="text-input num-sm" /></label>
-          </div>
+      <div class="settings-section">
+        <h4>锁屏与夜间护屏</h4>
+        <label class="switch-row"><input id="setFollowDisplay" type="checkbox" /><span class="pill-switch"></span><span>轮播时跟随 Windows 显示器熄屏和唤醒</span></label>
+        <label class="switch-row"><input id="setLockDim" type="checkbox" /><span class="pill-switch"></span><span>Windows 锁屏时自动保护小屏</span></label>
+        <div class="inline-fields">
+          <label>动作 <select id="setLockAction" class="select-input select-sm"><option value="blank">熄屏</option><option value="dim">降亮</option></select></label>
+          <label>降亮 % <input id="setLockBright" type="number" min="0" max="100" class="text-input num-sm" /></label>
         </div>
-
-        <div class="settings-section">
-          <h4>插件管理</h4>
-          <div class="inline-fields">
-            <button id="rescanBtn" class="btn btn-ghost" title="重新扫描 my_plugins/ 外部插件">↻ 重扫插件</button>
-            <button id="openPluginDirBtn" class="btn btn-ghost" title="打开外部插件目录">插件目录</button>
-            <span id="pluginResult" role="status"></span>
-          </div>
+        <div class="inline-fields">
+          <label>空闲降亮(分钟,0关) <input id="setIdleMin" type="number" min="0" max="1440" class="text-input num-sm" /></label>
+          <label>亮度 % <input id="setIdleBright" type="number" min="0" max="100" class="text-input num-sm" /></label>
         </div>
-        <div class="settings-section">
-          <h4>壁纸主题</h4>
-          <div class="inline-fields">
-            <input id="setWallpaper" type="text" class="text-input flex-1" placeholder="选择自定义壁纸图片路径（壁纸主题使用）" />
-            <button id="pickWallpaperBtn" class="btn btn-subtle">浏览</button>
-          </div>
-        </div>
-
-        <div class="settings-section">
-          <h4>本机 API</h4>
-          <label class="switch-row"><input id="setApiEnabled" type="checkbox" /><span class="pill-switch"></span><span>允许本机程序推送内容</span></label>
-          <div class="inline-fields">
-            <label>端口 <input id="setApiPort" type="number" min="1024" max="65535" class="text-input num-sm" /></label>
-          </div>
+        <label class="switch-row"><input id="setNightEnabled" type="checkbox" /><span class="pill-switch"></span><span>启用夜间定时降亮</span></label>
+        <div class="inline-fields">
+          <label>开始 <input id="setNightStart" type="text" class="text-input num-sm" placeholder="23:00" /></label>
+          <label>结束 <input id="setNightEnd" type="text" class="text-input num-sm" placeholder="07:00" /></label>
+          <label>亮度 % <input id="setNightBright" type="number" min="0" max="100" class="text-input num-sm" /></label>
         </div>
       </div>
-      <div class="modal-foot">
-        <div class="spacer"></div>
-        <button data-close="settingsModal" class="btn btn-ghost">取消</button>
-        <button id="saveSettingsBtn" class="btn btn-cyan">保存并生效</button>
+
+      <div class="settings-section">
+        <div class="portable-row">
+          <h4 id="dataHeading">本机数据</h4>
+          <button id="exportPortableBtn" type="button" class="btn btn-subtle">导出个人便携包</button>
+        </div>
+        <p id="dataLocation" class="setting-hint"></p>
+        <p class="setting-hint">包含方案、待办、草稿和引用图片，不含插件和系统接入。个人包请勿公开。</p>
+        <p id="exportResult" role="status" class="setting-hint" hidden></p>
+      </div>
+      <div class="settings-section">
+        <h4>AI 接入与插件</h4>
+        <div class="inline-fields">
+          <button id="manageAiBtn" class="btn btn-subtle">管理 AI 接入</button>
+          <span>Codex、Gemini CLI、Antigravity</span>
+        </div>
+        <div class="inline-fields">
+          <button id="rescanBtn" class="btn btn-ghost" title="重新扫描 my_plugins/ 外部插件">↻ 重扫插件</button>
+          <button id="openPluginDirBtn" class="btn btn-ghost" title="打开外部插件目录">插件目录</button>
+          <span id="pluginResult" role="status"></span>
+        </div>
+      </div>
+      <div class="settings-section">
+        <h4>壁纸主题</h4>
+        <div class="inline-fields">
+          <input id="setWallpaper" type="text" class="text-input flex-1" placeholder="选择自定义壁纸图片路径（壁纸主题使用）" />
+          <button id="pickWallpaperBtn" class="btn btn-subtle">浏览</button>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <h4>本机 API</h4>
+        <label class="switch-row"><input id="setApiEnabled" type="checkbox" /><span class="pill-switch"></span><span>允许本机程序推送内容</span></label>
+        <div class="inline-fields">
+          <label>端口 <input id="setApiPort" type="number" min="1024" max="65535" class="text-input num-sm" /></label>
+        </div>
       </div>
     </div>
-  </div>
+    <div class="modal-foot">
+      <div class="spacer"></div>
+      <span id="settingsError" class="form-error" role="alert"></span>
+      <button data-dismiss class="btn btn-ghost">取消</button>
+      <button id="saveSettingsBtn" class="btn btn-accent">保存并生效</button>
+    </div>
+  </dialog>
 
   <!-- Autostart Blocked Modal (Huorong / WinError 5) -->
-  <div id="autostartModal" class="modal-backdrop hidden">
-    <div class="modal modal-sm">
-      <div class="modal-head">
-        <div>
-          <h3 class="text-orange">未能登记自启项</h3>
-          <p>请检查写入权限，或改用当前用户的启动文件夹</p>
-        </div>
-        <button data-close="autostartModal" class="btn btn-ghost btn-icon">✕</button>
+  <dialog id="autostartModal" class="modal studio-dialog modal-sm" aria-label="开机自启">
+    <div class="modal-head">
+      <div>
+        <h3 class="text-orange">未能登记自启项</h3>
+        <p>请检查写入权限，或改用当前用户的启动文件夹</p>
       </div>
-      <div class="blocked-body">
-        <p id="autostartErrText" class="err-box"></p>
-        <p>你可以选择以下任一方式完成开机自启：</p>
-        <ul>
-          <li>改用 Windows「启动」文件夹快捷方式（<code>LumasyncStudio.lnk</code>）；</li>
-          <li>手动打开启动文件夹放置快捷方式。</li>
-        </ul>
-      </div>
-      <div class="modal-foot">
-        <button id="useStartupFolderBtn" class="btn btn-cyan">自动写入启动文件夹</button>
-        <button id="prepareDragShortcutBtn" class="btn btn-accent">生成快捷方式并打开目录</button>
-        <button data-close="autostartModal" class="btn btn-ghost">关闭</button>
-      </div>
+      <button data-dismiss aria-label="关闭" class="btn btn-ghost btn-icon">✕</button>
     </div>
-  </div>
+    <div class="blocked-body">
+      <p id="autostartErrText" class="err-box"></p>
+      <p>你可以选择以下任一方式完成开机自启：</p>
+      <ul>
+        <li>改用 Windows「启动」文件夹快捷方式（<code>LumasyncStudio.lnk</code>）；</li>
+        <li>手动打开启动文件夹放置快捷方式。</li>
+      </ul>
+    </div>
+    <div class="modal-foot">
+      <button id="useStartupFolderBtn" class="btn btn-accent">自动写入启动文件夹</button>
+      <button id="prepareDragShortcutBtn" class="btn btn-accent">生成快捷方式并打开目录</button>
+      <button data-dismiss class="btn btn-ghost">关闭</button>
+    </div>
+  </dialog>
+
+  <dialog class="modal studio-dialog" id="aiDialog" aria-labelledby="aiDialogTitle">
+    <div class="modal-head">
+      <div><h3 id="aiDialogTitle">管理 AI 接入</h3><p>当前用户的所有项目共用，接入配置独立于方案</p></div>
+      <button type="button" class="btn btn-ghost btn-icon" aria-label="关闭" data-dismiss>✕</button>
+    </div>
+    <div class="dialog-body">
+      <div id="aiRows"></div>
+      <p class="setting-hint">接入会修改所选工具的用户级 Hooks。小屏会显示项目目录名和工作状态，不保存对话或代码。</p>
+    </div>
+    <div class="modal-foot">
+      <button id="checkAiBtn" class="btn btn-subtle">重新检查</button>
+      <div class="spacer"></div>
+      <button class="btn btn-primary" type="button" data-dismiss>完成</button>
+    </div>
+  </dialog>
 
   <dialog class="modal studio-dialog" id="diagnosticsDialog" aria-labelledby="diagnosticsTitle">
     <div class="modal-head">
@@ -331,7 +363,7 @@
       <button id="testNotifyBtn" class="btn btn-subtle hidden">测试通知插播</button>
       <div class="spacer"></div>
       <button type="button" id="refreshDiag" class="btn btn-ghost">重新检查</button>
-      <button type="button" class="btn btn-cyan" data-dismiss>完成</button>
+      <button type="button" class="btn btn-accent" data-dismiss>完成</button>
     </div>
   </dialog>
 
@@ -359,7 +391,7 @@
       </div>
       <div class="modal-foot">
         <button type="button" class="btn btn-ghost" data-dismiss>取消</button>
-        <button type="submit" id="profileSubmit" class="btn btn-cyan">创建副本</button>
+        <button type="submit" id="profileSubmit" class="btn btn-accent">创建副本</button>
       </div>
     </form>
   </dialog>
@@ -372,7 +404,7 @@
         <button class="btn btn-ghost" value="cancel" autofocus>取消</button>
         <div class="spacer"></div>
         <button class="btn btn-subtle" id="choiceDiscard" value="discard">不保存</button>
-        <button class="btn btn-cyan" id="choiceAccept" value="accept">保存</button>
+        <button class="btn btn-accent" id="choiceAccept" value="accept">保存</button>
       </div>
     </form>
   </dialog>

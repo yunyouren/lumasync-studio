@@ -3,27 +3,55 @@ param(
     [switch]$SkipTests,
     [switch]$SkipZip,
     [switch]$SkipInstall,
-    [switch]$Rollback
+    [switch]$Rollback,
+    [string]$PortableDir
 )
 
 $ErrorActionPreference = "Stop"
 $WorkspaceDir = Split-Path -Parent $PSScriptRoot
-$PortableDir = Join-Path $WorkspaceDir "LumasyncStudio"
+if (-not $PortableDir) { $PortableDir = Join-Path $WorkspaceDir "LumasyncStudio" }
+$PortableDir = [IO.Path]::GetFullPath($PortableDir).TrimEnd('\')
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\LumasyncStudio"
 $ZipPath = Join-Path $WorkspaceDir "LumasyncStudio-portable.zip"
 $ExeName = "LumasyncStudio.exe"
-$Assets = @(
-    "README.md", "demo_poster.png",
-    "profiles/default.json", "profiles/showcase.json",
-    "my_plugins/README.md",
+$PublicAssets = @(
+    "README.md", "LICENSE", "demo_poster.png",
+    "docs/assets/editor-wide.png", "docs/assets/ai-status.png",
+    "docs/assets/todos.png", "docs/assets/system-monitor.png",
     "examples/hello_plugin.json", "examples/hello_plugin.py"
 )
+$Assets = $PublicAssets + @("profiles/default.json", "profiles/showcase.json", "my_plugins/README.md")
+# One read-only marker is the only data/ entry. No user or template JSON in an upgrade ZIP.
+$PortableAssets = $PublicAssets + @("data/portable.txt")
+
+function Get-StudioAssetSource([string]$Base, [string]$Asset) {
+    if ($Asset -eq "data/portable.txt") { return (Join-Path $PSScriptRoot "docs/portable.txt") }
+    return (Join-Path $Base $Asset)
+}
 
 function Invoke-StudioCargo([string]$Action) {
     $options = @($Action, "--manifest-path", "src-tauri/Cargo.toml", "--offline", "--locked")
-    if ($Action -eq "build") { $options += "--release" }
-    cargo @options
-    if ($LASTEXITCODE -ne 0) { throw "cargo $Action failed ($LASTEXITCODE)" }
+    $originalFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    try {
+        if ($Action -eq "build") {
+            # The Tauri development runtime embeds the absolute project path.
+            $options += @("--release", "--features", "tauri/custom-protocol")
+            # Keep dependency panic locations useful without including the builder's home directory.
+            # Cargo's encoded separator also handles paths containing spaces.
+            $flags = @()
+            if ($originalFlags) { $flags += $originalFlags }
+            elseif ($env:RUSTFLAGS) { $flags += $env:RUSTFLAGS.Trim() -split '\s+' }
+            if ($env:USERPROFILE) { $flags += "--remap-path-prefix=$env:USERPROFILE=/builder" }
+            if ($env:CARGO_HOME) { $flags += "--remap-path-prefix=$env:CARGO_HOME=/cargo" }
+            if ($env:RUSTUP_HOME) { $flags += "--remap-path-prefix=$env:RUSTUP_HOME=/rustup" }
+            $flags += "--remap-path-prefix=$PSScriptRoot=/studio"
+            $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
+        }
+        cargo @options
+        if ($LASTEXITCODE -ne 0) { throw "cargo $Action failed ($LASTEXITCODE)" }
+    } finally {
+        $env:CARGO_ENCODED_RUSTFLAGS = $originalFlags
+    }
 }
 
 function Invoke-StudioCommand([string]$Exe, [string]$Action) {
@@ -157,25 +185,57 @@ function Start-StudioSession($Session, [string]$ExpectedBuild) {
     throw "Startup verification failed: $reason"
 }
 
-function Copy-StudioAssets([string]$Dir) {
+function Copy-StudioAssets([string]$Dir, [switch]$Portable) {
     $existing = [IO.File]::Exists((Join-Path $Dir $ExeName)) -and [IO.Directory]::Exists((Join-Path $Dir "profiles"))
-    foreach ($asset in $Assets) {
+    $items = if ($Portable) { $PortableAssets } else { $Assets }
+    foreach ($asset in $items) {
         # Do not resurrect a stock profile the user renamed or deleted.
         if ($existing -and $asset.StartsWith("profiles/")) { continue }
         $target = Join-Path $Dir $asset
         # Ship missing defaults on first installation. Never overwrite personal files.
         if ($asset -ne "README.md" -and (Test-Path -LiteralPath $target)) { continue }
         [void][IO.Directory]::CreateDirectory((Split-Path -Parent $target))
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $asset) -Destination $target -Force
+        Copy-Item -LiteralPath (Get-StudioAssetSource $PSScriptRoot $asset) -Destination $target -Force
+    }
+}
+
+function Get-StudioShowcaseUpdate([string]$Dir, [string]$Stage) {
+    $path = Join-Path $Dir 'profiles\showcase.json'
+    if (-not [IO.File]::Exists($path)) { return }
+    # Stock files from 1a241e2 and f561142 (LF and CRLF). A changed, renamed
+    # or deleted personal copy must never be replaced by a packaged sample.
+    $stock = @(
+        'D80D44B092BAABB086B684FEA6FBB0FB4E0EC7B1EC02BD1980B0D705EF2145D6',
+        'D276CF4CFD2F1B4C45327DBAAEF6B05EAB751D054700C85E2627339FF9161010',
+        '65A4752F74F667678E34B4EE7DF2960EA59CCAEE780EAE8EFB6AC47A6FC40F48',
+        '7E08B2FC50727F6949B68E1CA94C2A456D79FDCCC7382A3C4A367909CC6317FD'
+    )
+    $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+    if ($hash -in $stock) {
+        return @{source=(Join-Path $Stage 'profiles\showcase.json'); target=$path; backup=$null; expected=$hash}
+    }
+}
+
+function Assert-StudioPublicBinary([string]$Exe) {
+    $bytes = [IO.File]::ReadAllBytes($Exe)
+    foreach ($encoding in @([Text.Encoding]::UTF8, [Text.Encoding]::Unicode)) {
+        $text = $encoding.GetString($bytes)
+        foreach ($path in @($env:USERPROFILE, $PSScriptRoot)) {
+            if ($path -and $text.IndexOf($path, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "The executable still contains a local build path. Rebuild it before publishing."
+            }
+        }
     }
 }
 
 function New-StudioArchive([string]$Stage, [string]$Destination) {
+    Assert-StudioPublicBinary (Join-Path $Stage $ExeName)
+    $items = $PortableAssets
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::Open($Destination, 'Create')
     try {
-        foreach ($asset in @($ExeName) + $Assets) {
-            $source = Join-Path $Stage $asset
+        foreach ($asset in @($ExeName) + $items) {
+            $source = Get-StudioAssetSource $Stage $asset
             [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $source, $asset)
         }
     } finally { $archive.Dispose() }
@@ -184,7 +244,7 @@ function New-StudioArchive([string]$Stage, [string]$Destination) {
         $stream = $archive.GetEntry($ExeName).Open()
         try { $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
         finally { $stream.Dispose() }
-        if ($archive.Entries.Count -ne ($Assets.Count + 1) -or
+        if ((Compare-Object @($archive.Entries.FullName) (@($ExeName) + $items)) -or
             $hash -ne (Get-FileHash -LiteralPath (Join-Path $Stage $ExeName)).Hash) {
             throw "Portable archive did not match the staged build."
         }
@@ -206,7 +266,7 @@ function Publish-StudioRelease([array]$Files, $Session, [string]$Build) {
             [void][IO.Directory]::CreateDirectory((Split-Path -Parent $target))
             $entry = [pscustomobject]@{
                 target=$target; next="$target.$txn.next"; saved="$target.$txn.old"
-                backup=$item.backup; original=$exists; changed=$false; hash=$sourceHash
+                backup=$item.backup; original=$exists; changed=$false; hash=$sourceHash; expected=$item.expected
             }
             $prepared.Add($entry)
             # Copy into the destination directory to inherit its local ACL and integrity level.
@@ -221,6 +281,9 @@ function Publish-StudioRelease([array]$Files, $Session, [string]$Build) {
             $stopped = $true
         }
         foreach ($entry in $prepared) {
+            # The editor could have saved a last-minute change during staging.
+            if ($entry.expected -and (-not [IO.File]::Exists($entry.target) -or
+                (Get-FileHash -LiteralPath $entry.target -Algorithm SHA256).Hash -ne $entry.expected)) { continue }
             if ($entry.original) {
                 [IO.File]::Replace($entry.next, $entry.target, $entry.saved)
             } else {
@@ -262,7 +325,7 @@ function Publish-StudioRelease([array]$Files, $Session, [string]$Build) {
         }
     }
     foreach ($entry in $prepared) {
-        if (-not $entry.original) { continue }
+        if (-not $entry.original -or -not $entry.changed) { continue }
         if ($entry.backup) {
             # Keep exactly one previous binary per installation. Existing personal backups are unrelated.
             try {
@@ -290,12 +353,19 @@ function Set-StudioShortcut {
     $shortcut.Save()
 }
 
+function Get-StudioBackup([string]$Dir) {
+    $base = if ($Dir -eq $PortableDir) { Join-Path $Dir "data" } else { $Dir }
+    return (Join-Path $base "cache\LumasyncStudio.previous.exe")
+}
+
 function Invoke-StudioRelease {
+    if ($PortableDir -eq $InstallDir -or $PortableDir -eq $PSScriptRoot) {
+        throw "Choose a separate portable directory, outside the source and installed application."
+    }
     $dirs = @($PortableDir)
     if (-not $SkipInstall) { $dirs = @($InstallDir, $PortableDir) }
-    $binaries = @($dirs | ForEach-Object { Join-Path $_ $ExeName })
     if ($Rollback) {
-        $source = Join-Path $dirs[0] "cache\LumasyncStudio.previous.exe"
+        $source = Get-StudioBackup $dirs[0]
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "No previous build at $source" }
     } else {
         if (-not $SkipTests) { Invoke-StudioCargo test }
@@ -315,21 +385,48 @@ function Invoke-StudioRelease {
         if (-not $report.ok -or ($report.program_count -ne 10 -and -not ($Rollback -and $report.program_count -eq 8)) -or $report.root -ne $stage) {
             throw "Staged selftest did not pass for all expected programs."
         }
+        if (-not $Rollback) {
+            $sample = Get-Content -LiteralPath (Join-Path $stage 'profiles\showcase.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (Compare-Object @($report.render_checks.type_id) @($sample.pages.program)) {
+                throw "The showcase must include each built-in program exactly once."
+            }
+        }
         if (-not $Rollback -and (-not $report.build -or $report.version -ne (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion)) {
             throw "Staged build number or version mismatch."
         }
         Write-Host "Selftest passed: $($report.version) #$($report.build), $($report.program_count) programs."
+        $legacy = $Rollback -and $null -eq $report.portable
+        if ($legacy) {
+            if ($SkipInstall) { throw "Cannot restore a flat build over portable data/." }
+            Write-Warning "Older build cannot read data/. Rolling back only the installed app, preserving portable files."
+            $dirs = @($InstallDir)
+        }
+        $binaries = @($dirs | ForEach-Object { Join-Path $_ $ExeName })
         $files = @()
         foreach ($dir in $dirs) {
-            $files += @{source=$exe; target=(Join-Path $dir $ExeName); backup=(Join-Path $dir "cache\LumasyncStudio.previous.exe")}
+            $files += @{source=$exe; target=(Join-Path $dir $ExeName); backup=(Get-StudioBackup $dir)}
+            if (-not $Rollback -and $dir -ne $PortableDir) {
+                $sample = Get-StudioShowcaseUpdate $dir $stage
+                if ($sample) { $files += $sample }
+            }
         }
-        if (-not $SkipZip) {
+        if (-not $SkipZip -and -not $legacy) {
             $archive = Join-Path $stage "portable.zip"
             New-StudioArchive $stage $archive
+            $unpacked = Join-Path $stage "portable-check"
+            [IO.Compression.ZipFile]::ExtractToDirectory($archive, $unpacked)
+            Invoke-StudioCommand (Join-Path $unpacked $ExeName) "--selftest"
+            $check = Get-Content -LiteralPath (Join-Path $unpacked "data\studio_selftest.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (-not $check.ok -or -not $check.portable -or $check.build -ne $report.build -or
+                $check.root -ne (Join-Path $unpacked "data") -or $check.program_count -ne $report.program_count -or
+                (Compare-Object @("default", "showcase") @($check.profiles))) {
+                throw "Unpacked ZIP did not initialize its own portable data."
+            }
+            Write-Host "Portable ZIP selftest passed: isolated data and both stock profiles."
             $files += @{source=$archive; target=$ZipPath; backup=$null}
         }
         $session = Get-StudioSession $binaries
-        foreach ($dir in $dirs) { Copy-StudioAssets $dir }
+        foreach ($dir in $dirs) { Copy-StudioAssets $dir -Portable:($dir -eq $PortableDir) }
         Publish-StudioRelease $files $session $report.build
         if (-not $SkipInstall) { Set-StudioShortcut }
         Write-Host "Verified release $($report.version) #$($report.build) SHA256 $((Get-FileHash -LiteralPath $exe).Hash)"

@@ -121,6 +121,7 @@ pub fn report(app: Option<&AppHandle>, detailed: bool) -> Value {
         "pid": app.map(|_| std::process::id()),
         "version": VERSION, "build": BUILD,
         "exe": std::env::current_exe().ok(),
+        "portable": crate::portable::is_portable(),
         "profile": settings.last_profile,
         "configured_port": settings.port,
         "visible": visible, "minimized": minimized,
@@ -150,8 +151,10 @@ pub fn report(app: Option<&AppHandle>, detailed: bool) -> Value {
         out["autostart"] = json!({
             "enabled": startup.enabled, "method": startup.method,
             "disabled_by_windows": startup.disabled_by_windows,
-            "matches_current": startup.matches_current, "error": startup.error
+            "matches_current": startup.matches_current, "error": startup.error,
+            "other_install": startup.other_install, "can_rebind": startup.can_rebind
         });
+        out["data_dir"] = json!(app_root());
         out["last_error"] = json!(last_error(&app_root()));
         out["api_enabled"] = json!(settings.local_api_enabled);
         out["api_configured_port"] = json!(settings.local_api_port);

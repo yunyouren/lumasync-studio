@@ -1,6 +1,7 @@
 # Default checks only simulate processes. -TestRuntime additionally launches an isolated
 # copy of the installed application with HTTP off and a nonexistent serial port.
-param([switch]$TestRuntime)
+# -TestPortable runs only headless ZIP selftests and exports synthetic data.
+param([switch]$TestRuntime, [switch]$TestPortable)
 $ErrorActionPreference = "Stop"
 $project = Split-Path -Parent $PSScriptRoot
 . (Join-Path $project "build_release.ps1")
@@ -75,8 +76,57 @@ function Assert-Text([string]$Path, [string]$Value) {
     if ([IO.File]::ReadAllText($Path) -ne $Value) { throw "Unexpected file content at $Path" }
 }
 
+function Test-StudioPortableZip([string]$Path, [string]$Work) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $plain = Join-Path $Work "portable original"
+    $fresh = Join-Path $Work "portable moved"
+    $personal = Join-Path $Work "test export.zip"
+    [IO.Compression.ZipFile]::ExtractToDirectory($Path, $plain)
+    $exe = Join-Path $plain $ExeName
+    $data = Join-Path $plain "data"
+    if ([IO.Directory]::GetFiles($data, "*", "AllDirectories").Count -ne 1) { throw "Public ZIP contained personal files" }
+    Invoke-StudioCommand $exe "--selftest"
+    $report = Get-Content -LiteralPath (Join-Path $data "studio_selftest.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not $report.portable -or -not $report.ok -or $report.root -ne $data) { throw "Incorrect first-run root" }
+    $external = Join-Path $Work "original media"
+    [void][IO.Directory]::CreateDirectory($external)
+    $picture = Join-Path $external "wall.png"
+    Copy-Item -LiteralPath (Join-Path $plain "demo_poster.png") -Destination $picture
+    $prefs = @{theme="wallpaper"; wallpaper_path=$picture; port="COM88"; last_profile="showcase"}
+    [IO.File]::WriteAllText((Join-Path $data "studio_settings.json"), ($prefs | ConvertTo-Json))
+    $profilePath = Join-Path $data "profiles\showcase.json"
+    $profile = Get-Content -LiteralPath $profilePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    ($profile.pages | Where-Object program -eq "gallery").settings.path = $external
+    [IO.File]::WriteAllText($profilePath, ($profile | ConvertTo-Json -Depth 9))
+    [IO.File]::WriteAllText((Join-Path $data "todos.json"), '[{"id":"t","title":"sample","done":false,"pinned":false}]')
+    [IO.File]::WriteAllText((Join-Path $data "editor_drafts.json"), '{"todo":{"id":"t","text":"unconfirmed"}}')
+    [IO.File]::WriteAllText((Join-Path $data "my_plugins\private.py"), "test")
+    Invoke-StudioCommand $exe ('--export-portable "' + $personal + '"')
+    [IO.Directory]::Move($external, (Join-Path $Work "unavailable"))
+    [IO.Compression.ZipFile]::ExtractToDirectory($personal, $fresh)
+    $new = Join-Path $fresh "data"
+    if ([IO.File]::Exists((Join-Path $new "my_plugins\private.py")) -or
+        [IO.File]::Exists((Join-Path $new "studio_selftest.json")) -or [IO.Directory]::Exists((Join-Path $new "cache"))) {
+        throw "Private archive included plugins, selftest or cache"
+    }
+    Invoke-StudioCommand (Join-Path $fresh $ExeName) "--selftest"
+    $after = Get-Content -LiteralPath (Join-Path $new "studio_selftest.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+    $settings = Get-Content -LiteralPath (Join-Path $new "studio_settings.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+    $drafts = Get-Content -LiteralPath (Join-Path $new "editor_drafts.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+    $todos = Get-Content -LiteralPath (Join-Path $new "todos.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+    $copy = Get-Content -LiteralPath (Join-Path $new "profiles\showcase.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+    $album = ($copy.pages | Where-Object program -eq "gallery").settings.path
+    if (-not $after.ok -or -not $after.portable -or $after.root -ne $new -or $report.build -ne $after.build -or
+        $settings.port -or $settings.wallpaper_path -notlike "media/*" -or $album -notlike "media/*" -or
+        -not [IO.File]::Exists((Join-Path $new $settings.wallpaper_path)) -or
+        -not [IO.File]::Exists((Join-Path $new "$album/wall.png")) -or $drafts.todo.text -ne "unconfirmed" -or
+        $todos.title -ne "sample") { throw "Moved personal archive did not restore all content" }
+    Write-Host "PASS v$($after.version) #$($after.build) portable executable, export and moved ZIP with external media offline"
+}
+
 try {
     [void][IO.Directory]::CreateDirectory($sandbox)
+    if ($TestPortable) { Test-StudioPortableZip $ZipPath $sandbox }
     $new = Join-Path $sandbox "new.bin"
     [IO.File]::WriteAllText($new, "version2")
     $batch = @()
@@ -97,6 +147,58 @@ try {
         Assert-Text (Join-Path $dir "my_plugins\README.md") "my plugin"
         $batch += @{ source=$new; target=$dest; backup=(Join-Path $dir "cache\previous.exe") }
     }
+    # A public ZIP is safe to extract over personal data, even if the stage
+    # contains private configuration, a draft, or an edited default profile.
+    $sampleExe = Join-Path $sandbox "paths.bin"
+    foreach ($encoding in @([Text.Encoding]::UTF8, [Text.Encoding]::Unicode)) {
+        [IO.File]::WriteAllText($sampleExe, "$project/private", $encoding)
+        $caught = $false
+        try { Assert-StudioPublicBinary $sampleExe } catch { $caught = $_.Exception.Message -like "*local build path*" }
+        if (-not $caught) { throw "Did not reject a binary containing the build path" }
+    }
+    Write-Host "PASS local build path leak detection"
+    $publicZip = Join-Path $sandbox "public.zip"
+    New-StudioArchive $dir $publicZip
+    $unpack = Join-Path $sandbox "fresh"
+    [IO.Compression.ZipFile]::ExtractToDirectory($publicZip, $unpack)
+    $listed = @([IO.Directory]::GetFiles($unpack, "*", "AllDirectories") |
+        ForEach-Object { $_.Substring($unpack.Length+1).Replace('\','/') })
+    $allowed = @($ExeName, "README.md", "LICENSE", "demo_poster.png", "data/portable.txt",
+        "docs/assets/editor-wide.png", "docs/assets/ai-status.png", "docs/assets/todos.png",
+        "docs/assets/system-monitor.png", "examples/hello_plugin.json", "examples/hello_plugin.py")
+    if (Compare-Object $allowed $listed) { throw "Unexpected files in public portable ZIP" }
+    [void][IO.Directory]::CreateDirectory((Join-Path $unpack "data\profiles"))
+    $personal = @("profiles/default.json", "todos.json", "editor_drafts.json", "studio_settings.json")
+    foreach ($name in $personal) { [IO.File]::WriteAllText((Join-Path $unpack "data/$name"), "my $name") }
+    Copy-StudioAssets $unpack -Portable
+    if (Test-Path -LiteralPath (Join-Path $unpack "profiles")) { throw "Created flat portable profiles" }
+    $archive = [IO.Compression.ZipFile]::OpenRead($publicZip)
+    try {
+        foreach ($file in $archive.Entries) {
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($file, (Join-Path $unpack $file.FullName), $true)
+        }
+    } finally { $archive.Dispose() }
+    foreach ($name in $personal) { Assert-Text (Join-Path $unpack "data/$name") "my $name" }
+    if (Test-Path -LiteralPath (Join-Path $unpack "data/profiles/showcase.json")) { throw "Recreated deleted showcase" }
+    Write-Host "PASS public ZIP allowlist, separate portable data and in-place upgrade"
+
+    # Only byte-identical old showcase files can be upgraded. A concurrent
+    # user edit between staging and replacement must also be preserved.
+    $samplePath = Join-Path $dir "profiles\showcase.json"
+    if (Get-StudioShowcaseUpdate $dir $project) { throw "Recreated a deleted sample" }
+    [IO.File]::WriteAllText($samplePath, "personal copy")
+    if (Get-StudioShowcaseUpdate $dir $project) { throw "Replaced a customized sample" }
+    $candidate = @{source=(Join-Path $project "profiles\showcase.json"); target=$samplePath; backup=$null;
+        expected=(Get-FileHash -LiteralPath $samplePath).Hash}
+    [IO.File]::WriteAllText($samplePath, "late change")
+    Publish-StudioRelease @($candidate) $null "sample"
+    Assert-Text $samplePath "late change"
+    $candidate.expected = (Get-FileHash -LiteralPath $samplePath).Hash
+    Publish-StudioRelease @($candidate) $null "sample"
+    if ((Get-FileHash -LiteralPath $samplePath).Hash -ne (Get-FileHash -LiteralPath $candidate.source).Hash) {
+        throw "Unchanged sample was not upgraded"
+    }
+    Write-Host "PASS deleted, customized and concurrently edited showcase files"
     $zip = Join-Path $sandbox "portable.zip"
     $batch += @{source=$new; target=$zip}
     $session = [pscustomobject]@{exe=$batch[0].target}

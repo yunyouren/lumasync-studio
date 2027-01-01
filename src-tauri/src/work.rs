@@ -277,23 +277,45 @@ struct Task {
     alerted: bool,
     closed: bool,
 }
+#[derive(Serialize)]
+pub struct SourceActivity {
+    provider: Provider,
+    age_seconds: u64,
+}
+
 #[derive(Default)]
-pub struct Sessions(Vec<Task>);
+pub struct Sessions {
+    tasks: Vec<Task>,
+    last_event: [Option<Instant>; Provider::ALL.len()],
+}
 impl Sessions {
+    pub fn has_active(&self, now: Instant) -> bool {
+        self.tasks.iter().any(|t| !t.closed
+            && matches!(t.kind, Kind::Active | Kind::Priority)
+            && now.saturating_duration_since(t.seen).as_secs() < 900)
+    }
+
+    // Report receipt separately from hook installation. No project names,
+    // conversations or commands are needed in the connection manager.
     pub fn sources(&self) -> Vec<Provider> {
-        Provider::ALL
-            .into_iter()
-            .filter(|p| self.0.iter().any(|t| t.provider == *p))
-            .collect()
+        self.activity().into_iter().map(|s| s.provider).collect()
+    }
+
+    pub fn activity(&self) -> Vec<SourceActivity> {
+        Provider::ALL.into_iter().filter_map(|provider| {
+            let latest = self.last_event[provider as usize]?;
+            Some(SourceActivity { provider, age_seconds: latest.elapsed().as_secs() })
+        }).collect()
     }
     pub fn receive(&mut self, m: Message, now: Instant) -> Option<Kind> {
         use Event::*;
+        self.last_event[m.provider as usize] = Some(now);
         let same = |t: &Task| t.provider == m.provider && t.session == m.session;
-        let mut find = self.0.iter().position(|t| same(t) && t.turn == m.turn);
+        let mut find = self.tasks.iter().position(|t| same(t) && t.turn == m.turn);
         // Gemini and Antigravity don't provide a Codex turn id. Keep one
         // current round per conversation. PreInvocation may repeat in that round.
         if let Some(i) = find.filter(|_| m.provider != Provider::Codex) {
-            let t = &mut self.0[i];
+            let t = &mut self.tasks[i];
             if let (Some(prev), Some(stamp)) = (t.stamp, m.stamp) {
                 if stamp < prev || (stamp == prev && m.event == UserPromptSubmit) {
                     return None;
@@ -305,7 +327,7 @@ impl Sessions {
                     || matches!(t.kind, Kind::Ended | Kind::Interrupted)
                     || (m.provider == Provider::Gemini && m.stamp.is_some())
                 {
-                    self.0.remove(i);
+                    self.tasks.remove(i);
                     find = None;
                 } else {
                     let stale = now.duration_since(t.seen).as_secs() >= 900;
@@ -315,32 +337,32 @@ impl Sessions {
             }
         }
         if m.event == SessionEnd {
-            for t in self.0.iter_mut().filter(|t| same(t)) {
+            for t in self.tasks.iter_mut().filter(|t| same(t)) {
                 t.closed = true
             }
             return Some(Kind::Active);
         }
         if find.is_none() {
-            if m.event != UserPromptSubmit && self.0.iter().any(|t| same(t)) {
+            if m.event != UserPromptSubmit && self.tasks.iter().any(&same) {
                 return None;
             }
-            for t in self.0.iter_mut().filter(|t| same(t)) {
+            for t in self.tasks.iter_mut().filter(|t| same(t)) {
                 t.closed = true
             }
-            if self.0.len() >= 64 {
+            if self.tasks.len() >= 64 {
                 let i = self
-                    .0
+                    .tasks
                     .iter()
                     .position(|t| t.closed)
                     .or_else(|| {
-                        self.0
+                        self.tasks
                             .iter()
                             .position(|t| matches!(t.kind, Kind::Ended | Kind::Interrupted))
                     })
                     .unwrap_or(0);
-                self.0.remove(i);
+                self.tasks.remove(i);
             }
-            self.0.push(Task {
+            self.tasks.push(Task {
                 provider: m.provider,
                 stamp: m.stamp,
                 session: m.session,
@@ -354,9 +376,9 @@ impl Sessions {
             })
         }
         let t = if let Some(i) = find {
-            &mut self.0[i]
+            &mut self.tasks[i]
         } else {
-            self.0.last_mut().unwrap()
+            self.tasks.last_mut().unwrap()
         };
         if t.closed
             || matches!(t.kind, Kind::Ended | Kind::Interrupted)
@@ -385,13 +407,13 @@ impl Sessions {
         }
     }
     fn card(&self, now: Instant) -> Card {
-        let mut card = Card::empty(if self.0.is_empty() {
+        let mut card = Card::empty(if self.tasks.is_empty() {
             "尚未收到 AI 事件"
         } else {
             "暂无活动会话"
         });
         let mut tasks = vec![];
-        for t in self.0.iter().filter(|t| !t.closed) {
+        for t in self.tasks.iter().filter(|t| !t.closed) {
             let age = now.duration_since(t.seen).as_secs();
             let active = matches!(t.kind, Kind::Active | Kind::Priority);
             if age >= if active { 3600 } else { 300 } {
@@ -452,6 +474,26 @@ impl Sessions {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn activity_for_rotation_excludes_history_and_stale_sessions() {
+        let now = Instant::now();
+        for event in ["Stop", "Interrupt", "SessionEnd"] {
+            let mut s = Sessions::default();
+            let msg = |e| parse(Provider::Codex, &serde_json::to_vec(&serde_json::json!({
+                "session_id":"one","turn_id":"one","hook_event_name":e
+            })).unwrap()).unwrap();
+            assert!(!s.has_active(now));
+            s.receive(msg("UserPromptSubmit"), now);
+            assert!(s.has_active(now));
+            s.receive(msg("PermissionRequest"), now);
+            assert!(s.has_active(now + Duration::from_secs(899)));
+            assert!(!s.has_active(now + Duration::from_secs(900)));
+            s.receive(msg(event), now);
+            assert!(!s.has_active(now));
+            if event != "SessionEnd" { assert!(!s.card(now).rows.is_empty()); }
+        }
+    }
+
     #[test]
     fn independent_providers_and_repeated_invocations() {
         use Provider::*;

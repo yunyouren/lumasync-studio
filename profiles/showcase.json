@@ -4,7 +4,7 @@
   "brightness": 100,
   "pages": [
     {
-      "id": "clock_weather_1798596028624",
+      "id": "showcase_clock_weather",
       "name": "智能时钟 · 天气",
       "program": "clock_weather",
       "duration": 8.0,
@@ -15,14 +15,14 @@
       }
     },
     {
-      "id": "system_monitor_1798596028624",
+      "id": "showcase_system_monitor",
       "name": "系统监控",
       "program": "system_monitor",
       "duration": 8.0,
       "settings": {}
     },
     {
-      "id": "now_playing_1798596028624",
+      "id": "showcase_now_playing",
       "name": "正在播放 · 歌词",
       "program": "now_playing",
       "duration": 8.0,
@@ -31,7 +31,7 @@
       }
     },
     {
-      "id": "focus_timer_1798596028624",
+      "id": "showcase_focus_timer",
       "name": "专注番茄钟",
       "program": "focus_timer",
       "duration": 8.0,
@@ -42,57 +42,71 @@
       }
     },
     {
-      "id": "countdown_1798596028624",
+      "id": "showcase_countdown",
       "name": "纪念日倒计时",
       "program": "countdown",
       "duration": 8.0,
       "settings": {
-        "title": "距离 2027 新年",
-        "target": "2027-01-01 00:00",
-        "finished": "时间到！",
-        "accent": "#ff7d20",
-        "alt": false
+        "title": "距离下一个新年",
+        "done_text": "新年快乐！",
+        "accent": "#ff7d20"
       }
     },
     {
-      "id": "ticker_1798596028624",
+      "id": "showcase_ticker",
       "name": "滚动字幕",
       "program": "ticker",
       "duration": 8.0,
       "settings": {
-        "text": "LUMASYNC STUDIO  ·  所有内容都可以自由定制  ·  插件示例",
+        "text": "LUMASYNC STUDIO  ·  在右侧编辑文字、字号和滚动速度",
         "size": 42,
         "speed": 24.0,
-        "fps": 30.0,
-        "color": "#f5f8ff",
-        "accent": "#ff7d20",
-        "alt": false
+        "accent": "#ff7d20"
       }
     },
     {
-      "id": "custom_card_1798596028624",
+      "id": "showcase_custom_card",
       "name": "自定义文字卡片",
       "program": "custom_card",
       "duration": 8.0,
       "settings": {
-        "eyebrow": "HELLO FROM PLUGIN",
         "title": "我的自定义卡片",
         "subtitle": "编辑字段就能实时改变小屏内容",
         "accent": "#ff7d20",
-        "alt": false
+        "badge": "HELLO FROM STUDIO"
       }
     },
     {
-      "id": "gallery_1798596028625",
+      "id": "showcase_gallery",
       "name": "相册 · 演示海报",
       "program": "gallery",
       "duration": 8.0,
       "settings": {
         "path": "demo_poster.png",
-        "interval_sec": 5.0,
         "fit": "contain",
-        "rotate": "0",
-        "background": "#000000"
+        "interval": 5.0
+      }
+    },
+    {
+      "id": "showcase_todos",
+      "name": "待办清单",
+      "program": "todos",
+      "duration": 8.0,
+      "settings": {
+        "rows": "3",
+        "progress": true,
+        "skip_idle": false
+      }
+    },
+    {
+      "id": "showcase_ai_status",
+      "name": "AI 工作状态",
+      "program": "ai_status",
+      "duration": 8.0,
+      "settings": {
+        "alerts": false,
+        "end_alerts": false,
+        "skip_idle": false
       }
     }
   ]

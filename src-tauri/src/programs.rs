@@ -2,7 +2,7 @@
 
 use crate::canvas::{render_error_card, render_notification_card, Canvas2x, FontBank, FontRole};
 use crate::settings::{app_root, user_plugins_dir, ProfilePage};
-use crate::telemetry::{MediaTelemetry, SystemTelemetry, WeatherTelemetry};
+use crate::telemetry::{MediaTelemetry, SystemTelemetry, WeatherSnapshot, WeatherTelemetry};
 use crate::theme::{parse_hex_color, Rgba, ScreenTheme};
 use chrono::{Datelike, Local, NaiveDateTime, Timelike, Weekday};
 use image::RgbaImage;
@@ -106,6 +106,54 @@ fn field(key: &str, label: &str, kind: &str, default: Value, help: &str) -> Fiel
     }
 }
 
+fn builtin_schema(id: &str) -> Option<&'static ProgramSchema> {
+    static SCHEMAS: std::sync::OnceLock<Vec<ProgramSchema>> = std::sync::OnceLock::new();
+    SCHEMAS.get_or_init(builtin_schemas).iter().find(|s| s.type_id == id)
+}
+
+impl FieldDef {
+    fn number(&self, raw: Option<&Value>) -> f64 {
+        let value = raw.and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
+            .filter(|x| x.is_finite()).unwrap_or_else(|| self.default.as_f64().unwrap_or(0.));
+        let value = if self.kind == "int" { value.round() } else { value };
+        value.clamp(self.min.unwrap_or(f64::MIN), self.max.unwrap_or(f64::MAX))
+    }
+}
+
+// Share bounds with the editor schema and the renderer. Keep absent values
+// implicit and do not rewrite external plugins' fields or unknown settings.
+pub(crate) fn normalize_fields(page: &mut ProfilePage) {
+    let Some(schema) = builtin_schema(&page.program) else { return };
+    // Older copies of the bundled showcase used these alternate keys.
+    let alias = match page.program.as_str() {
+        "countdown" => Some(("finished", "done_text")),
+        "custom_card" => Some(("eyebrow", "badge")),
+        "gallery" => Some(("interval_sec", "interval")),
+        _ => None,
+    };
+    if let Some((old, new)) = alias {
+        if let Some(value) = page.settings.remove(old) {
+            page.settings.entry(new).or_insert(value);
+        }
+    }
+    for field in &schema.fields {
+        if !matches!(field.kind.as_str(), "float" | "int") { continue; }
+        if let Some(raw) = page.settings.get_mut(&field.key) {
+            let value = field.number(Some(raw));
+            *raw = if field.kind == "int" { Value::from(value as i64) } else { Value::from(value) };
+        }
+    }
+}
+
+fn number(program: &str, s: &Map<String, Value>, key: &str) -> f64 {
+    let field = builtin_schema(program).unwrap().fields.iter().find(|f| f.key == key).unwrap();
+    field.number(s.get(key))
+}
+
+fn next_new_year(now: NaiveDateTime) -> String {
+    format!("{}-01-01 00:00", now.year() + 1)
+}
+
 pub fn builtin_schemas() -> Vec<ProgramSchema> {
     vec![
         ProgramSchema {
@@ -193,7 +241,7 @@ pub fn builtin_schemas() -> Vec<ProgramSchema> {
             refresh_interval: 0.5,
             fields: vec![
                 field("title", "事件标题", "text", Value::String("跨年倒计时".into()), ""),
-                field("target", "目标时间", "text", Value::String("2027-01-01 00:00".into()), "格式：YYYY-MM-DD HH:MM"),
+                field("target", "目标时间", "text", Value::String(next_new_year(Local::now().naive_local())), "格式：YYYY-MM-DD HH:MM"),
                 field("done_text", "到达提示", "text", Value::String("目标时刻已到达".into()), ""),
                 field("accent", "强调色", "color", Value::String("#ff7a1a".into()), ""),
             ],
@@ -255,7 +303,7 @@ pub fn builtin_schemas() -> Vec<ProgramSchema> {
             category: "效率".into(),
             version: "1.0".into(),
             author: "Lumasync Studio".into(),
-            description: "所有方案共用本机清单，修改立即保存。".into(),
+            description: "所有方案共用本机清单，回车或 Ctrl+S 确认待办。".into(),
             refresh_interval: 3600.,
             fields: vec![
                 FieldDef { choices: vec!["1".into(), "2".into(), "3".into()], ..field("rows", "显示条数", "choice", Value::from("3"), "") },
@@ -288,7 +336,7 @@ pub fn builtin_schemas() -> Vec<ProgramSchema> {
             description: "支持单张图片或整个文件夹自动轮播（PNG/JPG/WebP/GIF/BMP），可选 contain/cover 适配。".into(),
             refresh_interval: 0.1,
             fields: vec![
-                field("path", "图片或文件夹路径", "path", Value::String("demo_poster.png".into()), "相对路径基于软件根目录"),
+                field("path", "图片或文件夹路径", "path", Value::String("demo_poster.png".into()), "相对路径基于数据目录，便携版为 data"),
                 FieldDef {
                     key: "interval".into(),
                     label: "每张停留（秒）".into(),
@@ -338,24 +386,20 @@ impl Default for FocusState {
 
 impl FocusState {
     pub fn elapsed(&self) -> f64 {
-        if self.paused {
-            self.paused_elapsed.max(0.0)
-        } else {
-            self.started_at.elapsed().as_secs_f64()
-        }
+        self.paused_elapsed + if self.paused { 0.0 } else { self.started_at.elapsed().as_secs_f64() }
     }
 
     pub fn control(&mut self, action: &str, focus_sec: f64, break_sec: f64) {
         match action {
             "pause" => {
                 if !self.paused {
-                    self.paused_elapsed = self.started_at.elapsed().as_secs_f64();
+                    self.paused_elapsed = self.elapsed();
                     self.paused = true;
                 }
             }
             "resume" => {
                 if self.paused {
-                    self.started_at = Instant::now() - Duration::from_secs_f64(self.paused_elapsed);
+                    self.started_at = Instant::now();
                     self.paused = false;
                 }
             }
@@ -381,7 +425,7 @@ impl FocusState {
                     (round_idx + 1.0) * cycle
                 };
                 self.paused_elapsed = next_elapsed;
-                self.started_at = Instant::now() - Duration::from_secs_f64(next_elapsed);
+                self.started_at = Instant::now();
             }
             _ => {}
         }
@@ -413,6 +457,8 @@ struct ExtEntry {
 // Render context
 // ---------------------------------------------------------------------------
 
+type ClockSnapshot = (NaiveDateTime, String, WeatherSnapshot);
+
 // Only skip frames whose entire visible input can be compared cheaply.
 #[derive(PartialEq)]
 pub struct FrameKey {
@@ -424,7 +470,7 @@ pub struct FrameKey {
     focus: Option<(u64, bool)>,
     photo: Option<(u64, usize)>,
     wallpaper: Option<(String, Option<gallery::Version>)>,
-    clock: Option<(NaiveDateTime, String, Option<crate::telemetry::WeatherData>)>,
+    clock: Option<ClockSnapshot>,
 }
 
 pub struct FramePlan {
@@ -446,7 +492,7 @@ pub struct RenderContext {
     pub media: Arc<MediaTelemetry>,
     pub clock_font: Mutex<String>,
     pub started_at: Instant,
-    focus_map: Mutex<HashMap<String, FocusState>>,
+    focus_map: Mutex<HashMap<String, HashMap<String, FocusState>>>,
     gallery: Mutex<gallery::Gallery>,
     ext_manifests: Mutex<HashMap<String, ExternalPluginManifest>>,
     ext_cache: Arc<Mutex<HashMap<String, ExtEntry>>>,
@@ -532,11 +578,8 @@ impl RenderContext {
     }
 
     pub fn refresh_interval_for(&self, type_id: &str) -> f64 {
-        static SCHEMAS: std::sync::OnceLock<Vec<ProgramSchema>> = std::sync::OnceLock::new();
-        for s in SCHEMAS.get_or_init(builtin_schemas) {
-            if s.type_id == type_id {
-                return s.refresh_interval;
-            }
+        if let Some(s) = builtin_schema(type_id) {
+            return s.refresh_interval;
         }
         if let Ok(g) = self.ext_manifests.lock() {
             if let Some(m) = g.get(type_id) {
@@ -546,16 +589,25 @@ impl RenderContext {
         0.25
     }
 
-    pub fn focus_action(&self, page: &ProfilePage, action: &str) {
-        let focus_sec = get_f64(&page.settings, "focus_minutes", 25.0).max(1.0) * 60.0;
-        let break_sec = get_f64(&page.settings, "break_minutes", 5.0).max(0.0) * 60.0;
+    pub fn move_timers(&self, old: &str, target: Option<&str>) {
+        let mut timers = self.focus_map.lock().unwrap();
+        let old_timers = timers.remove(old);
+        if let (Some(target), Some(entries)) = (target, old_timers) {
+            timers.insert(target.to_owned(), entries);
+        }
+    }
+
+    pub fn focus_action(&self, stem: &str, page: &ProfilePage, action: &str) {
+        if page.program != "focus_timer" { return; }
+        let focus_sec = number("focus_timer", &page.settings, "focus_minutes") * 60.0;
+        let break_sec = number("focus_timer", &page.settings, "break_minutes") * 60.0;
         if let Ok(mut map) = self.focus_map.lock() {
-            let st = map.entry(page.id.clone()).or_default();
+            let st = map.entry(stem.to_owned()).or_default().entry(page.id.clone()).or_default();
             st.control(action, focus_sec, break_sec);
         }
     }
 
-    pub fn prepare(&self, page: &ProfilePage, theme: &ScreenTheme) -> FramePlan {
+    pub fn prepare(&self, page: &ProfilePage, theme: &ScreenTheme, stem: &str, playing: bool) -> FramePlan {
         let start = Instant::now();
         let mut due = start + Duration::from_secs_f64(self.refresh_interval_for(&page.program).clamp(0.01, 86400.0));
         let mut system = None;
@@ -571,8 +623,8 @@ impl RenderContext {
             }
             "gallery" => {
                 let path = get_str(&page.settings, "path", "demo_poster.png");
-                let interval = get_f64(&page.settings, "interval", 5.);
-                let sample = self.gallery.lock().unwrap().sample(&app_root().join(path), self.started_at, interval);
+                let interval = number("gallery", &page.settings, "interval");
+                let sample = self.gallery.lock().unwrap().sample(&crate::settings::media_path(&path), self.started_at, interval);
                 due = sample.due;
                 photo = Some(sample);
                 true
@@ -585,12 +637,20 @@ impl RenderContext {
             }
             "focus_timer" => {
                 let mut timers = self.focus_map.lock().unwrap();
-                let timer = timers.entry(page.id.clone()).or_default();
-                let elapsed = timer.elapsed();
-                focus = Some((elapsed.floor() as u64, timer.paused));
-                if !timer.paused {
-                    due = timer.started_at + Duration::from_secs(elapsed.floor() as u64 + 1);
-                }
+                // Merely opening a profile, including its disabled pages, must
+                // not start a timer. Preview reads an existing timer if present.
+                let timer = if playing && page.enabled {
+                    Some(&*timers.entry(stem.to_owned()).or_default().entry(page.id.clone()).or_default())
+                } else {
+                    timers.get(stem).and_then(|pages| pages.get(&page.id))
+                };
+                focus = Some(if let Some(timer) = timer {
+                    let elapsed = timer.elapsed();
+                    if !timer.paused {
+                        due = timer.started_at + Duration::from_secs_f64(elapsed.floor() + 1. - timer.paused_elapsed);
+                    }
+                    (elapsed.floor() as u64, timer.paused)
+                } else { (0, false) });
                 true
             }
             "custom_card" => true,
@@ -601,7 +661,7 @@ impl RenderContext {
                 due = start + next_tick(now, seconds);
                 let city = get_str(&page.settings, "city", "南京栖霞");
                 let data = self.weather.get(&city);
-                if self.weather.is_fetching(&city) {
+                if data.fetching() {
                     due = due.min(start + Duration::from_millis(500));
                 }
                 let mut visible = now.with_nanosecond(0).unwrap();
@@ -627,17 +687,18 @@ impl RenderContext {
 
     #[cfg(test)]
     fn frame_key(&self, page: &ProfilePage, theme: &ScreenTheme) -> Option<FrameKey> {
-        self.prepare(page, theme).key
+        self.prepare(page, theme, "", false).key
     }
 
-    pub fn render_page(&self, page: &ProfilePage, theme: &ScreenTheme) -> Canvas2x {
-        let plan = self.prepare(page, theme);
+    pub fn render_page(&self, page: &ProfilePage, theme: &ScreenTheme, stem: &str) -> Canvas2x {
+        let plan = self.prepare(page, theme, stem, false);
         self.render_prepared(page, theme, &plan)
     }
 
     pub fn render_prepared(&self, page: &ProfilePage, theme: &ScreenTheme, plan: &FramePlan) -> Canvas2x {
         match page.program.as_str() {
-            "clock_weather" => self.render_clock_weather(&page.settings, theme),
+            "clock_weather" => self.render_clock_weather(&page.settings, theme,
+                plan.key.as_ref().unwrap().clock.as_ref().unwrap()),
             "system_monitor" => self.render_system_monitor(&page.settings, theme, plan.key.as_ref().unwrap().system.as_ref().unwrap()),
             "now_playing" => self.render_now_playing(&page.settings, theme),
             "focus_timer" => self.render_focus(plan.key.as_ref().unwrap().focus.unwrap(), &page.settings, theme),
@@ -651,19 +712,15 @@ impl RenderContext {
     }
 
     // ------------------------------------------------------------------ 1. Clock + Weather
-    fn render_clock_weather(&self, s: &Map<String, Value>, theme: &ScreenTheme) -> Canvas2x {
+    fn render_clock_weather(&self, s: &Map<String, Value>, theme: &ScreenTheme,
+        (now, clock_style, weather): &ClockSnapshot) -> Canvas2x {
         let mut c = Canvas2x::new(Arc::clone(&self.fonts));
         c.fill_theme_bg(theme);
 
-        let now = Local::now();
         let label = get_str(s, "label", "LUMASYNC HUB");
+        let label = c.fonts.ellipsize(&label, 9.5, FontRole::Display, 235.);
         let city = get_str(s, "city", "南京栖霞");
         let show_sec = get_bool(s, "show_seconds", true);
-        let clock_style = self
-            .clock_font
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| "sans".into());
 
         // Header
         c.draw_badge(14.0, 11.0, &label, theme.accent_primary, theme.badge_fg_dark);
@@ -718,24 +775,40 @@ impl RenderContext {
 
         // Divider + weather card (right)
         c.draw_line(284.0, 40.0, 284.0, 120.0, 1.0, theme.divider);
-        if let Some(wx) = self.weather.get(&city) {
+        if let WeatherSnapshot::Current(wx) | WeatherSnapshot::Stale { data: wx, .. } = weather {
             c.draw_weather_icon(318.0, 68.0, 0.95, &wx.kind, theme.id == "warm");
             let temp = format!("{:.0}°", wx.temperature.round());
             c.draw_text(350.0, 80.0, &temp, 36.0, FontRole::Display, theme.text_primary);
-            let desc = c.fonts.ellipsize(&wx.desc, 13.0, FontRole::Bold, 118.0);
+            let desc = if matches!(weather, WeatherSnapshot::Stale { .. }) {
+                format!("{} · {}", wx.desc, wx.city)
+            } else { wx.desc.clone() };
+            let desc = c.fonts.ellipsize(&desc, 13.0, FontRole::Bold, 118.0);
             c.draw_text(298.0, 103.0, &desc, 13.0, FontRole::Bold, theme.text_secondary);
-            let mut detail = wx.city.clone();
-            if let (Some(hi), Some(lo)) = (wx.high, wx.low) {
-                detail.push_str(&format!("  {:.0}°/{:.0}°", hi.round(), lo.round()));
-            }
+            let detail = match weather {
+                WeatherSnapshot::Stale { refreshing: true, .. } => "缓存数据 · 更新中".into(),
+                WeatherSnapshot::Stale { .. } => "缓存数据 · 更新失败".into(),
+                _ => match (wx.high, wx.low) {
+                    (Some(hi), Some(lo)) => format!("{}  {:.0}°/{:.0}°", wx.city, hi.round(), lo.round()),
+                    _ => wx.city.clone(),
+                },
+            };
             let detail_fit = c.fonts.ellipsize(&detail, 10.5, FontRole::Regular, 118.0);
-            c.draw_text(298.0, 121.0, &detail_fit, 10.5, FontRole::Regular, theme.text_muted);
+            let detail_color = if matches!(weather, WeatherSnapshot::Stale { .. }) {
+                theme.text_secondary
+            } else { theme.text_muted };
+            c.draw_text(298.0, 121.0, &detail_fit, 10.5, FontRole::Regular, detail_color);
         } else {
             c.draw_weather_icon(318.0, 68.0, 0.9, "cloud", theme.id == "warm");
             c.draw_text(352.0, 79.0, "--°", 32.0, FontRole::Display, theme.text_secondary);
             let city_fit = c.fonts.ellipsize(&city, 12.0, FontRole::Regular, 116.0);
             c.draw_text(298.0, 104.0, &city_fit, 12.0, FontRole::Regular, theme.text_secondary);
-            c.draw_text(298.0, 121.0, "天气加载中…", 10.0, FontRole::Regular, theme.text_muted);
+            let hint = match weather {
+                WeatherSnapshot::Loading => "天气加载中…",
+                WeatherSnapshot::MissingCity => "请设置天气城市",
+                _ => "天气暂不可用 · 将重试",
+            };
+            let y = if city.trim().is_empty() { 104.0 } else { 121.0 };
+            c.draw_text(298.0, y, hint, 10.0, FontRole::Regular, theme.text_secondary);
         }
 
         // Subtle footer left
@@ -911,8 +984,8 @@ impl RenderContext {
     fn render_focus(&self, (seconds, paused): (u64, bool), s: &Map<String, Value>, theme: &ScreenTheme) -> Canvas2x {
         let mut c = Canvas2x::new(Arc::clone(&self.fonts));
         c.fill_theme_bg(theme);
-        let focus_sec = get_f64(s, "focus_minutes", 25.0).max(1.0) * 60.0;
-        let break_sec = get_f64(s, "break_minutes", 5.0).max(0.0) * 60.0;
+        let focus_sec = number("focus_timer", s, "focus_minutes") * 60.0;
+        let break_sec = number("focus_timer", s, "break_minutes") * 60.0;
         let task = get_str(s, "task", "专注工作");
 
         // The ring, percentage and digits share one whole-second sample.
@@ -977,16 +1050,17 @@ impl RenderContext {
         let mut c = Canvas2x::new(Arc::clone(&self.fonts));
         c.fill_theme_bg(theme);
         let title = get_str(s, "title", "跨年倒计时");
-        let target_str = get_str(s, "target", "2027-01-01 00:00");
+        let now = Local::now().naive_local();
+        let target_str = get_str(s, "target", &next_new_year(now));
         let done_text = get_str(s, "done_text", "目标时刻已到达");
         let accent = parse_hex_color(&get_str(s, "accent", "#ff7a1a"), theme.accent_primary);
 
         c.draw_badge(14.0, 11.0, "COUNTDOWN", accent, theme.badge_fg_dark);
-        c.draw_text_right(414.0, 24.0, &target_str, 10.5, FontRole::Mono, theme.text_muted);
+        let target_fit = c.fonts.ellipsize(&target_str, 10.5, FontRole::Mono, 260.);
+        c.draw_text_right(414.0, 24.0, &target_fit, 10.5, FontRole::Mono, theme.text_muted);
         let t_fit = c.fonts.ellipsize(&title, 18.0, FontRole::Bold, 396.0);
         c.draw_text(16.0, 56.0, &t_fit, 18.0, FontRole::Bold, theme.text_primary);
 
-        let now = Local::now().naive_local();
         let target = NaiveDateTime::parse_from_str(&target_str, "%Y-%m-%d %H:%M")
             .or_else(|_| NaiveDateTime::parse_from_str(&target_str, "%Y-%m-%d %H:%M:%S"))
             .or_else(|_| {
@@ -995,10 +1069,11 @@ impl RenderContext {
             });
 
         if let Ok(tgt) = target {
-            let diff = tgt.signed_duration_since(now).num_seconds();
-            if diff <= 0 {
+            if tgt <= now {
+                let done_text = c.fonts.ellipsize(&done_text, 28., FontRole::Bold, 396.);
                 c.draw_text(16.0, 106.0, &done_text, 28.0, FontRole::Bold, theme.accent_ok);
             } else {
+                let diff = (tgt.signed_duration_since(now).num_milliseconds() + 999).max(1000) / 1000;
                 let d = diff / 86400;
                 let h = (diff % 86400) / 3600;
                 let m = (diff % 3600) / 60;
@@ -1014,7 +1089,7 @@ impl RenderContext {
                         &format!("{val:02}"),
                         30.0,
                         FontRole::Display,
-                        if i == 0 { accent } else { theme.text_primary },
+                        if i == 0 && accent.contrast(theme.card_fill) >= 3. { accent } else { theme.text_primary },
                     );
                     c.draw_text_center(x + 46.0, 121.0, unit, 10.0, FontRole::Regular, theme.text_muted);
                 }
@@ -1030,8 +1105,8 @@ impl RenderContext {
         let mut c = Canvas2x::new(Arc::clone(&self.fonts));
         c.fill_theme_bg(theme);
         let text = get_str(s, "text", "LUMASYNC STUDIO v3").replace('\n', "   ·   ");
-        let size = get_f64(s, "size", 34.0).clamp(18.0, 64.0) as f32;
-        let speed = get_f64(s, "speed", 36.0).clamp(8.0, 160.0) as f32;
+        let size = number("ticker", s, "size") as f32;
+        let speed = number("ticker", s, "speed") as f32;
         let accent = parse_hex_color(&get_str(s, "accent", "#ff7a1a"), theme.accent_primary);
 
         let tw = c.fonts.measure(&text, size, FontRole::Bold);
@@ -1086,6 +1161,7 @@ impl RenderContext {
         let accent = parse_hex_color(&get_str(s, "accent", "#38d9ff"), theme.accent_secondary);
 
         c.fill_rect(0.0, 0.0, 5.0, 140.0, accent);
+        let badge = c.fonts.ellipsize(&badge, 9.5, FontRole::Display, 374.);
         c.draw_badge(18.0, 14.0, &badge, accent, theme.badge_fg_dark);
         let t_fit = c.fonts.ellipsize(&title, 28.0, FontRole::Bold, 390.0);
         c.draw_text(18.0, 78.0, &t_fit, 28.0, FontRole::Bold, theme.text_primary);
@@ -1274,12 +1350,6 @@ fn get_bool(s: &Map<String, Value>, key: &str, default: bool) -> bool {
     s.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
 }
 
-fn get_f64(s: &Map<String, Value>, key: &str, default: f64) -> f64 {
-    s.get(key)
-        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|x| x.parse().ok())))
-        .unwrap_or(default)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1417,7 +1487,7 @@ mod tests {
         assert!(key.is_some());
         let start = Instant::now();
         for _ in 0..100 {
-            std::hint::black_box(ctx.render_page(&page, &t).to_rgb888());
+            std::hint::black_box(ctx.render_page(&page, &t, "").to_rgb888());
         }
         let redraw = start.elapsed();
         let start = Instant::now();
@@ -1431,9 +1501,9 @@ mod tests {
         page.program = "gallery".into();
         let image = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../demo_poster.png");
         page.settings.insert("path".into(), Value::String(image.display().to_string()));
-        let first = ctx.prepare(&page, &t);
+        let first = ctx.prepare(&page, &t, "", false);
         assert!(first.photo.as_ref().unwrap().image.is_ok());
-        assert!(first.key.is_some() && first.key == ctx.prepare(&page, &t).key);
+        assert!(first.key.is_some() && first.key == ctx.prepare(&page, &t, "", false).key);
         assert!(first.due.saturating_duration_since(Instant::now()) > Duration::from_secs(1));
         for program in ["ticker", "countdown"] {
             page.program = program.into();
@@ -1442,27 +1512,99 @@ mod tests {
     }
 
     #[test]
+    fn timer_preview_is_read_only_and_profiles_are_independent() {
+        let ctx = RenderContext::new("sans".into());
+        let theme = ScreenTheme::from_id("warm", "");
+        let mut pg = ProfilePage { program: "focus_timer".into(), ..ProfilePage::default() };
+        let snapshot = |page: &ProfilePage, stem: &str, playing| {
+            ctx.prepare(page, &theme, stem, playing).key.unwrap().focus.unwrap()
+        };
+        let _thumbnail = ctx.render_page(&pg, &theme, "one");
+        assert_eq!(snapshot(&pg, "one", false), (0, false));
+        pg.enabled = false;
+        let _ = snapshot(&pg, "one", true);
+        assert!(ctx.focus_map.lock().unwrap().is_empty());
+        pg.enabled = true;
+        assert_eq!(snapshot(&pg, "one", true), (0, false));
+        assert_eq!(ctx.focus_map.lock().unwrap().len(), 1);
+        ctx.focus_action("one", &pg, "pause");
+        ctx.focus_action("one", &pg, "skip");
+        assert_eq!(snapshot(&pg, "one", false), (1500, true));
+        assert_eq!(snapshot(&pg, "copy", true), (0, false));
+        ctx.move_timers("one", Some("renamed"));
+        assert_eq!(snapshot(&pg, "renamed", false), (1500, true));
+        assert_eq!(snapshot(&pg, "one", false), (0, false));
+        ctx.move_timers("renamed", None);
+        assert_eq!(snapshot(&pg, "renamed", false), (0, false));
+    }
+
+    #[test]
     fn focus_ring_only_changes_at_second_boundaries() {
         let ctx = RenderContext::new("sans".into());
         let theme = ScreenTheme::from_id("warm", "");
         let pg = ProfilePage { id: "timer".into(), program: "focus_timer".into(),
             name: "timer".into(), duration: 8., enabled: true, settings: Map::new() };
-        ctx.focus_action(&pg, "pause");
+        ctx.focus_action("", &pg, "pause");
         let frame = |elapsed| {
-            ctx.focus_map.lock().unwrap().get_mut(&pg.id).unwrap().paused_elapsed = elapsed;
-            ctx.render_page(&pg, &theme).to_rgb888()
+            ctx.focus_map.lock().unwrap().get_mut("").unwrap().get_mut(&pg.id).unwrap().paused_elapsed = elapsed;
+            ctx.render_page(&pg, &theme, "").to_rgb888()
         };
         let a = frame(321.01);
         assert!(a == frame(321.99));
         assert!(a != frame(322.0));
-        ctx.focus_action(&pg, "resume");
-        let plan = ctx.prepare(&pg, &theme);
-        let at = ctx.focus_map.lock().unwrap()[&pg.id].started_at;
-        assert_eq!(plan.due, at + Duration::from_secs(323));
-        ctx.focus_action(&pg, "reset");
+        ctx.focus_action("", &pg, "resume");
+        let plan = ctx.prepare(&pg, &theme, "", false);
+        let at = ctx.focus_map.lock().unwrap()[""][&pg.id].started_at;
+        assert_eq!(plan.due, at + Duration::from_secs(1));
+        ctx.focus_action("", &pg, "reset");
         assert_eq!(ctx.frame_key(&pg, &theme).unwrap().focus, Some((0, false)));
-        ctx.focus_action(&pg, "skip");
+        ctx.focus_action("", &pg, "skip");
         assert_eq!(ctx.frame_key(&pg, &theme).unwrap().focus, Some((1500, false)));
+    }
+
+    #[test]
+    fn weather_and_custom_color_frames_match_their_visible_state() {
+        use crate::telemetry::WeatherData;
+        let ctx = RenderContext::new("sans".into());
+        let theme = ScreenTheme::from_id("warm", "");
+        let data = WeatherData { city: "南京栖霞".into(), temperature: -12., high: Some(0.),
+            low: Some(-15.), code: 71, desc: "小雪".into(), kind: "snow".into() };
+        let when = NaiveDateTime::parse_from_str("2027-01-01 20:16", "%Y-%m-%d %H:%M").unwrap();
+        let save = |name: &str, canvas: &Canvas2x| {
+            if let Some(dir) = std::env::var_os("STUDIO_SCREENSHOTS") {
+                std::fs::write(std::path::Path::new(&dir).join(format!("{name}.png")), canvas.to_png_1x()).unwrap();
+            }
+        };
+        let mut frames = std::collections::HashSet::new();
+        for (name, weather) in [
+            ("loading", WeatherSnapshot::Loading),
+            ("no-city", WeatherSnapshot::MissingCity),
+            ("offline", WeatherSnapshot::Unavailable),
+            ("current", WeatherSnapshot::Current(data.clone())),
+            ("refreshing", WeatherSnapshot::Stale { data: data.clone(), refreshing: true }),
+            ("stale", WeatherSnapshot::Stale { data, refreshing: false }),
+        ] {
+            let mut fields = Map::new();
+            if name == "no-city" { fields.insert("city".into(), "".into()); }
+            let canvas = ctx.render_clock_weather(&fields, &theme, &(when, "sans".into(), weather));
+            save(name, &canvas);
+            assert!(frames.insert(canvas.to_rgb888()));
+        }
+        let mut fields = Map::new();
+        fields.insert("accent".into(), "#ffffff".into());
+        fields.insert("badge".into(), "明亮徽章 · 暖灰纸感".into());
+        save("custom-white", &ctx.render_custom_card(&fields, &theme));
+        fields.insert("accent".into(), "#ffee00".into());
+        save("countdown-bright", &ctx.render_countdown(&fields, &theme));
+    }
+
+    #[test]
+    fn new_year_default_advances_only_across_the_year_boundary() {
+        for (now, expected) in [("2026-12-31 23:59", "2027-01-01 00:00"),
+                               ("2027-01-01 00:00", "2028-01-01 00:00")] {
+            let t = NaiveDateTime::parse_from_str(now, "%Y-%m-%d %H:%M").unwrap();
+            assert_eq!(next_new_year(t), expected);
+        }
     }
 
     #[test]
@@ -1499,7 +1641,7 @@ mod tests {
         }
         for program in ["todos", "ai_status"] {
             page.program = program.into();
-            let plan = ctx.prepare(&page, &theme);
+            let plan = ctx.prepare(&page, &theme, "", false);
             assert_eq!(plan.key.as_ref().unwrap().work.as_ref().unwrap().rows.len(), 3);
             assert!(plan.key == ctx.frame_key(&page, &theme));
             let c = ctx.render_prepared(&page, &theme, &plan);
@@ -1512,6 +1654,24 @@ mod tests {
                     .save(std::path::Path::new(&dir).join(format!("{program}.png"))).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn showcase_matches_the_catalog_and_has_its_own_page_ids() {
+        use crate::settings::Profile;
+        let demo: Profile = serde_json::from_str(include_str!("../../profiles/showcase.json")).unwrap();
+        let default: Profile = serde_json::from_str(include_str!("../../profiles/default.json")).unwrap();
+        let mut ids: std::collections::HashSet<_> = default.pages.iter().map(|p| &p.id).collect();
+        let mut programs = std::collections::HashSet::new();
+        for page in &demo.pages {
+            assert!(page.enabled && ids.insert(&page.id) && programs.insert(&page.program));
+            let schema = builtin_schema(&page.program).unwrap();
+            for k in page.settings.keys() {
+                assert!(schema.fields.iter().any(|f| f.key == *k), "{}: unknown {k}", page.program);
+            }
+            if page.program == "countdown" { assert!(!page.settings.contains_key("target")); }
+        }
+        assert_eq!(programs.len(), builtin_schemas().len());
     }
 
     #[test]
@@ -1531,7 +1691,7 @@ mod tests {
                 enabled: true,
                 settings,
             };
-            let canvas = ctx.render_page(&page, &theme);
+            let canvas = ctx.render_page(&page, &theme, "");
             let rgb = canvas.to_rgb888();
             assert_eq!(rgb.len(), 428 * 140 * 3, "{}", schema.type_id);
             let mut wire = vec![0; crate::protocol::RGB565_BYTES];

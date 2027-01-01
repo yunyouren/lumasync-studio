@@ -3,6 +3,10 @@ src-tauri/gen/
 cache/
 todos.json
 studio_settings.json
+editor_drafts.json
+/media/
+/data/
+LumasyncStudio-*.zip
 studio_selftest.json
 *.tmp
 *.log

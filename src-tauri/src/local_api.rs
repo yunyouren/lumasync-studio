@@ -53,6 +53,10 @@ pub struct ApiServerHandle {
 }
 
 impl ApiServerHandle {
+    pub fn listening_on(&self, port: u16) -> bool {
+        self.bound_port == port && self.join.as_ref().is_some_and(|j| !j.is_finished())
+    }
+
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(j) = self.join.take() {
@@ -248,6 +252,19 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_port_can_be_retried_after_release() {
+        let holder = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let start = || start_api_server(port, Arc::new(Mutex::new(BroadcastStatus::default())), |_| {});
+        assert!(start().is_err());
+        drop(holder);
+        let api = start().unwrap();
+        assert!(api.listening_on(port));
+        assert!(!api.listening_on(0));
+        api.stop();
+    }
 
     #[test]
     fn api_status_and_notify() {

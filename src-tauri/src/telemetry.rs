@@ -272,11 +272,41 @@ fn fetch_weather_http(city: &str) -> Result<WeatherData, String> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum WeatherSnapshot {
+    MissingCity,
+    Loading,
+    Unavailable,
+    Current(WeatherData),
+    Stale { data: WeatherData, refreshing: bool },
+}
+
+impl WeatherSnapshot {
+    pub fn fetching(&self) -> bool {
+        matches!(self, Self::Loading | Self::Stale { refreshing: true, .. })
+    }
+}
+
 struct WeatherEntry {
     data: Option<WeatherData>,
-    last_attempt: Instant,
+    last_attempt: Option<Instant>,
     last_success: u64,
     busy: bool,
+}
+
+impl WeatherEntry {
+    fn stale(&self, now: u64) -> bool {
+        self.data.is_none() || now.saturating_sub(self.last_success) >= 900
+    }
+
+    fn snapshot(&self, now: u64) -> WeatherSnapshot {
+        match self.data.clone() {
+            None if self.busy => WeatherSnapshot::Loading,
+            None => WeatherSnapshot::Unavailable,
+            Some(data) if self.stale(now) => WeatherSnapshot::Stale { data, refreshing: self.busy },
+            Some(data) => WeatherSnapshot::Current(data),
+        }
+    }
 }
 
 pub struct WeatherTelemetry {
@@ -290,15 +320,12 @@ impl WeatherTelemetry {
         })
     }
 
-    pub fn is_fetching(&self, city: &str) -> bool {
-        self.entries.lock().is_ok_and(|m| m.get(city.trim()).is_some_and(|e| e.busy))
+    pub fn get(&self, city: &str) -> WeatherSnapshot {
+        if city.trim().is_empty() { return WeatherSnapshot::MissingCity; }
+        self.lookup(city.trim().to_string()).unwrap_or(WeatherSnapshot::Unavailable)
     }
 
-    pub fn get(&self, city: &str) -> Option<WeatherData> {
-        let key = city.trim().to_string();
-        if key.is_empty() {
-            return None;
-        }
+    fn lookup(&self, key: String) -> Option<WeatherSnapshot> {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -319,25 +346,24 @@ impl WeatherTelemetry {
                     .and_then(|s| serde_json::from_str::<CachedWeather>(&s).ok());
                 WeatherEntry {
                     data: cached.as_ref().map(|c| c.data.clone()),
-                    last_attempt: Instant::now() - Duration::from_secs(3600),
+                    last_attempt: None,
                     last_success: cached.map(|c| c.saved_at).unwrap_or(0),
                     busy: false,
                 }
             });
-            let stale = now_unix.saturating_sub(entry.last_success) > 900;
-            let cooled = entry.last_attempt.elapsed() > Duration::from_secs(45);
-            if !entry.busy && (entry.data.is_none() || stale) && cooled {
+            let cooled = entry.last_attempt.is_none_or(|t| t.elapsed() >= Duration::from_secs(45));
+            if !entry.busy && entry.stale(now_unix) && cooled {
                 entry.busy = true;
-                entry.last_attempt = Instant::now();
+                entry.last_attempt = Some(Instant::now());
                 should_fetch = true;
             }
-            entry.data.clone()
+            entry.snapshot(now_unix)
         };
 
         if should_fetch {
             let entries_bg = Arc::clone(&self.entries);
             let city_bg = key.clone();
-            std::thread::Builder::new()
+            let spawn = std::thread::Builder::new()
                 .name("lumasync-weather".into())
                 .spawn(move || {
                     let res = fetch_weather_http(&city_bg);
@@ -369,11 +395,16 @@ impl WeatherTelemetry {
                             e.busy = false;
                         }
                     }
-                })
-                .ok();
+                });
+            if spawn.is_err() {
+                let mut map = self.entries.lock().ok()?;
+                let entry = map.get_mut(&key)?;
+                entry.busy = false;
+                return Some(entry.snapshot(now_unix));
+            }
         }
 
-        result
+        Some(result)
     }
 }
 
@@ -760,6 +791,22 @@ impl MediaTelemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weather_distinguishes_failure_from_loading_and_stale_cache() {
+        assert_eq!(WeatherTelemetry::new().get("  "), WeatherSnapshot::MissingCity);
+        let mut entry = WeatherEntry { data: None, busy: true, last_attempt: None, last_success: 100 };
+        assert_eq!(entry.snapshot(100), WeatherSnapshot::Loading);
+        entry.busy = false;
+        assert_eq!(entry.snapshot(100), WeatherSnapshot::Unavailable);
+        let data = WeatherData { city: "测试".into(), temperature: 12., high: None, low: None,
+            code: 1, kind: "sun".into(), desc: "晴".into() };
+        entry.data = Some(data.clone());
+        assert_eq!(entry.snapshot(999), WeatherSnapshot::Current(data.clone()));
+        assert_eq!(entry.snapshot(1000), WeatherSnapshot::Stale { data: data.clone(), refreshing: false });
+        entry.busy = true;
+        assert_eq!(entry.snapshot(1001), WeatherSnapshot::Stale { data, refreshing: true });
+    }
 
     #[test]
     #[ignore = "requires a local NVIDIA driver and GPU"]

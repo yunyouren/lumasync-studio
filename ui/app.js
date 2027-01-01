@@ -12,7 +12,7 @@ const state = {
   status: {},
   selectedIdx: 0,
   dirty: false,
-  unapplied: false,
+  following: false,
   pluginRevision: 0,
   catalogSelected: null,
   previewTimer: null,
@@ -29,80 +29,311 @@ function setStatus(msg, isError = false) {
   el.classList.toggle("err", !!isError);
 }
 
-const draftKey = "lumasync.editorDraft.v1";
-let editTimer;
-let profileBusy = false;
-let savedProfile, appliedProfile;
+// The WebView journal only bridges the debounce / crash window. Durable
+// drafts live next to the EXE and are keyed by profile name, never its path.
+const journalKey = "lumasync.drafts.v3.pending";
+let draftFile = { profiles: Object.create(null), deferred: [], todo: null };
+let draftTask = Promise.resolve(true), draftTimer, draftPending = false, draftVersion = 0;
+let draftError = "", unreadableDrafts = false;
 
-function setDirty(flag, unapplied = state.unapplied) {
-  const changed = state.dirty !== flag;
-  state.dirty = flag;
-  state.unapplied = false;
-  $("dirtyBadge").classList.toggle("hidden", !flag);
-  $("dirtyBadge").textContent = state.unapplied ? "● 草稿未应用" : "● 已应用，未保存";
-  $("saveProfileBtn").disabled = !flag;
-
-  if (changed) invoke("set_editor_dirty", { dirty: flag }).catch((err) => setStatus(String(err), true));
-  if (!flag) clearTimeout(editTimer);
+async function readDraftFile() {
+  let disk;
+  try { disk = await invoke("read_drafts"); }
+  catch (err) {
+    unreadableDrafts = true;
+    draftError = "无法读取草稿，已保留原文件。请检查 editor_drafts.json 后重试 · " + (err?.message || err);
+  }
+  let pending;
+  try { pending = JSON.parse(localStorage.getItem(journalKey)); } catch (_) {}
+  const source = pending || disk || {};
+  draftFile.profiles = Object.assign(Object.create(null), source.profiles);
+  draftFile.deferred = source.deferred || [];
+  draftFile.todo = source.todo || null;
+  const migrated = [];
   try {
-    if (flag) {
-      localStorage.setItem(draftKey, JSON.stringify({
-        root: state.root, stem: state.profileStem, profile: state.profile, index: state.selectedIdx,
-      }));
-    } else localStorage.removeItem(draftKey);
-  } catch (_) {
-    if (flag) setStatus("本机暂存不可用，请在退出前保存方案", true);
+    // Earlier builds had a separate WebView folder per installation, with
+    // absolute paths embedded in the storage keys. Read them once on upgrade.
+    for (const key of Object.keys(localStorage)) {
+      try {
+        if (key.startsWith("lumasync.draft.v2:") || key === "lumasync.editorDraft.v1") {
+          const value = JSON.parse(localStorage.getItem(key));
+          const stem = key === "lumasync.editorDraft.v1" ? value.stem :
+            JSON.parse(key.slice("lumasync.draft.v2:".length))[1];
+          if (!stem || !Array.isArray(value?.profile?.pages)) continue;
+          const draft = {profile:value.profile, index:value.index || 0};
+          if (!draftFile.profiles[stem]) draftFile.profiles[stem] = draft;
+          else if (JSON.stringify(draftFile.profiles[stem].profile) !== JSON.stringify(draft.profile)) {
+            draftFile.deferred.push({stem, ...draft});
+          }
+        } else if (key.startsWith("lumasync.deferred.v1:")) {
+          const old = JSON.parse(localStorage.getItem(key));
+          if (!Array.isArray(old)) continue;
+          draftFile.deferred.push(...old);
+        } else if (key.startsWith("lumasync.todoDraft.v1:") && !draftFile.todo) {
+          draftFile.todo = JSON.parse(localStorage.getItem(key));
+        } else continue;
+        migrated.push(key);
+      } catch (_) { /* Leave unreadable legacy entries intact. */ }
+    }
+  } catch (_) { /* Disk storage still works if the journal is unavailable. */ }
+  deferred = draftFile.deferred;
+  todoDraft = draftFile.todo;
+  if (migrated.length || pending) {
+    markDrafts();
+    if (await flushDrafts()) {
+      try { for (const key of migrated) localStorage.removeItem(key); } catch (_) {}
+    }
   }
 }
 
-function refreshDraftState() {
-  const edited = JSON.stringify(state.profile);
-  setDirty(edited !== savedProfile || edited !== appliedProfile, edited !== appliedProfile);
+async function retryDraftRead() {
+  try {
+    const disk = await invoke("read_drafts");
+    if (disk?.todo || disk?.deferred?.length || Object.keys(disk?.profiles || {}).length) {
+      draftError = "原草稿已恢复。请先将 editor_drafts.json 另存一份并移出数据目录，再重试。";
+    } else {
+      unreadableDrafts = false;
+      draftError = "";
+      if (draftPending) await flushDrafts();
+    }
+  } catch (err) {
+    draftError = "仍无法读取原草稿 · " + (err?.message || err);
+  }
+  paintSave();
+}
+
+function markDrafts() {
+  draftFile.deferred = deferred;
+  draftFile.todo = todoDraft;
+  if (unreadableDrafts && !todoDraft && !deferred.length && !Object.keys(draftFile.profiles).length) {
+    // A successfully saved edit no longer needs a recovery file. Never
+    // overwrite unreadable data or trap a clean editor in the exit guard.
+    draftPending = false;
+    try { localStorage.removeItem(journalKey); } catch (_) {}
+    syncDirty();
+    return;
+  }
+  draftPending = true;
+  ++draftVersion;
+  try { localStorage.setItem(journalKey, JSON.stringify(draftFile)); } catch (_) {}
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(flushDrafts, state.dirty || todoDraft ? 250 : 0);
+  syncDirty();
+}
+
+function flushDrafts() {
+  clearTimeout(draftTimer);
+  if (unreadableDrafts) return Promise.resolve(false);
+  if (!draftPending) return draftTask;
+  const version = draftVersion;
+  draftTask = draftTask.then(async () => {
+    if (!draftPending || version !== draftVersion) return !draftPending;
+    try {
+      await invoke("store_drafts", {drafts: draftFile});
+      if (version !== draftVersion) return false;
+      draftPending = false;
+      draftError = "";
+      try { localStorage.removeItem(journalKey); } catch (_) {}
+      return true;
+    } catch (err) {
+      draftError = "本机草稿未写入 · " + (err?.message || err);
+      return false;
+    } finally { syncDirty(); paintSave(); }
+  });
+  return draftTask;
+}
+
+let profileBusy = false;
+let savedProfile, saving = false, liveChanged = false;
+let brightnessEdited = false, sliding = false;
+let liveError = "";
+let saveTimer, liveTimer, editTimer;
+let saveQueue = Promise.resolve(), dirtySignal = Promise.resolve();
+const undoStack = [];
+let lastInput, lastInputTime = 0;
+
+let profileSave = { kind: "saved" }, signalledDirty = false;
+let todoDraft = null, todoWrite = null, todoError = "", todoItems, todoUndo, todoView;
+
+
+function showSave(kind, error = "") {
+  profileSave = { kind, error };
+  paintSave();
+}
+
+function paintSave() {
+  const error = [profileSave.error, todoError, draftError].filter(Boolean).join(" · ");
+  const invalid = document.querySelector('.inspector input[aria-invalid="true"]');
+  const kind = error ? "failed" : todoWrite ? "saving" :
+    (todoDraft || invalid) && profileSave.kind === "saved" ? "pending" : profileSave.kind;
+  const label = $("saveState");
+  label.dataset.state = kind;
+  const waiting = kind === "pending" && todoDraft && !state.dirty;
+  label.textContent = invalid && kind === "pending" ? "数值待确认" : waiting ? "待办待确认" :
+    { saved: "已保存", pending: "等待保存", saving: "保存中…", failed: "保存失败" }[kind];
+  label.title = error || (todoDraft ? "Ctrl+S 确认待办并保存方案" : "方案自动保存 · Ctrl+S 立即保存");
+  $("retryBtn").classList.toggle("hidden", !error);
+  $("saveFailure").classList.toggle("hidden", !error);
+  $("saveCopyBtn").classList.toggle("hidden", !profileSave.error);
+  $("saveError").textContent = error;
+}
+
+function syncDirty() {
+  const dirty = !!(state.dirty || todoWrite || todoDraft || draftPending || exporting);
+  if (dirty === signalledDirty) return;
+  signalledDirty = dirty;
+  dirtySignal = dirtySignal.then(() => invoke("set_editor_dirty", { dirty }))
+    .catch((err) => { signalledDirty = !dirty; setStatus("无法更新编辑状态 · " + err, true); });
+}
+
+function setDirty(dirty) {
+  state.dirty = dirty;
+  if (dirty) {
+    draftFile.profiles[state.profileStem] = { profile: state.profile, index: state.selectedIdx };
+  } else {
+    delete draftFile.profiles[state.profileStem];
+  }
+  markDrafts();
+}
+
+// Both IPC calls update the runtime profile. Serialize them with profile switches
+// and take a value snapshot at send time, never replacing a newer editor value.
+function enqueueWrite(operation) {
+  const task = saveQueue.then(operation);
+  saveQueue = task.catch(() => {});
+  return task;
+}
+
+function flushSave() {
+  clearTimeout(saveTimer);
+  clearTimeout(liveTimer);
+  return enqueueWrite(async () => {
+    if (!state.dirty) return true;
+    const current = state.profileStem;
+    const snapshot = JSON.stringify(state.profile);
+    saving = true;
+    showSave("saving");
+    try {
+      if (snapshot !== savedProfile) {
+        await invoke("profile_command", { current, action: "save", target: "", profile: JSON.parse(snapshot),
+          updateBrightness: brightnessEdited });
+        savedProfile = snapshot;
+      } else if (liveChanged || brightnessEdited) {
+        // Undo after a live update must restore the running profile as well.
+        await invoke("update_profile_live", { current, profile: JSON.parse(snapshot), updateBrightness: brightnessEdited });
+      }
+      liveChanged = false;
+      const newer = snapshot !== JSON.stringify(state.profile);
+      setDirty(newer);
+      showSave(newer ? "pending" : "saved");
+      if (!newer) {
+        lastInput = null;
+        if (brightnessEdited) state.status.runtime_brightness = state.profile.brightness;
+        brightnessEdited = false;
+        if (liveError && $("statusMsg").textContent === liveError) setStatus("方案已保存");
+        liveError = "";
+      }
+      return !newer;
+    } catch (err) {
+      setDirty(true);
+      showSave("failed", "修改仍保留在编辑器中。可以重试或另存副本。 " + (err?.message || err));
+      return false;
+    } finally {
+      saving = false;
+    }
+  });
+}
+
+function rememberEdit(before, input) {
+  const now = performance.now();
+  if (!input || lastInput !== input || now - lastInputTime > 1000) {
+    undoStack.push(before);
+    if (undoStack.length > 30) undoStack.shift();
+  }
+  lastInput = input;
+  lastInputTime = now;
+  $("undoBtn").disabled = false;
+}
+
+function snapshotEdit() {
+  return { profile: JSON.stringify(state.profile), index: state.selectedIdx };
+}
+
+function scheduleEdit(before, input = null, delay = 300) {
+  updateRunButton();
+  const value = JSON.stringify(state.profile);
+  if (before?.profile === value && input !== $("brightnessSlider")) return;
+  if (before && before.profile !== value) rememberEdit(before, input);
+  clearTimeout(liveTimer);
+  clearTimeout(saveTimer);
+  const dirty = saving || liveChanged || brightnessEdited || value !== savedProfile;
+  setDirty(dirty);
+  showSave(dirty ? "pending" : "saved");
+  if (!dirty) return;
+  liveTimer = setTimeout(() => enqueueWrite(async () => {
+    if (!state.dirty || value !== JSON.stringify(state.profile)) return;
+    liveChanged = true;
+    try {
+      await invoke("update_profile_live", { current: state.profileStem, profile: JSON.parse(value),
+        updateBrightness: brightnessEdited });
+    } catch (err) {
+      liveError = "轮播更新失败，将在保存时重试 · " + (err?.message || err);
+      setStatus(liveError, true);
+    }
+  }), delay);
+  saveTimer = setTimeout(flushSave, 800);
 }
 
 function captureEdit(event) {
-  if (!currentPage() || profileBusy) return;
+  if (!currentPage() || profileBusy || event?.isComposing) return;
+  const before = snapshotEdit();
   collectInspectorIntoCurrent();
-  refreshDraftState();
+  if (event?.target.type === "number") {
+    const el = event.target;
+    el.setAttribute("aria-invalid", String(!el.value || !el.validity.valid));
+    paintSave();
+  }
+  if (before.profile === JSON.stringify(state.profile)) return;
+  scheduleEdit(before, event?.target);
+  if (state.following) setPreviewMode(false);
   clearTimeout(editTimer);
   clearTimeout(state.previewTimer);
   ++previewRequest;
-  if (event?.isComposing) return;
-  editTimer = setTimeout(async () => {
+  editTimer = setTimeout(() => {
     renderPlaylist();
     refreshThumbnails();
     tickPreview();
-    try {
-      const sent = JSON.stringify(state.profile);
-      await invoke("update_profile_live", { profile: state.profile });
-      appliedProfile = sent;
-      refreshDraftState();
-      setStatus("已同步到小屏，待保存");
-    } catch (err) {
-      setStatus("同步小屏失败，仍保留编辑内容 · " + (err?.message || err), true);
-    }
   }, 300);
 }
 
-async function liveStructure(message) {
+function renderEditor() {
+  clearTimeout(editTimer);
+  $("brightnessSlider").value = brightnessEdited ? state.profile.brightness :
+    state.status.runtime_brightness ?? state.profile.brightness ?? 100;
+  applyBrightnessPreviewFilter();
   renderPlaylist();
   renderInspector();
   refreshThumbnails();
   tickPreview();
-  if (state.unapplied) {
-    setStatus(message);
-    return;
-  }
-  try {
-    const sent = JSON.stringify(state.profile);
-    await invoke("update_profile_live", { profile: state.profile });
-    appliedProfile = sent;
-    refreshDraftState();
-    setStatus(message);
-  } catch (err) {
-    setDirty(true, true);
-    setStatus("更新小屏失败，草稿已保留 · " + (err?.message || err), true);
-  }
+}
+
+function liveStructure(before, message) {
+  scheduleEdit(before, null, 0);
+  setPreviewMode(false);
+  renderEditor();
+  setStatus(message);
+}
+
+function undoEdit() {
+  if (profileBusy || !undoStack.length) return;
+  const previous = undoStack.pop();
+  lastInput = null;
+  const oldBrightness = state.profile.brightness;
+  state.profile = JSON.parse(previous.profile);
+  brightnessEdited ||= oldBrightness !== state.profile.brightness;
+  state.selectedIdx = previous.index;
+  $("undoBtn").disabled = !undoStack.length;
+  liveStructure(null, "已撤销上一次方案编辑");
 }
 
 function choose(title, message, accept, discard = "", danger = false) {
@@ -113,7 +344,7 @@ function choose(title, message, accept, discard = "", danger = false) {
   $("choiceDiscard").textContent = discard;
   $("choiceDiscard").classList.toggle("hidden", !discard);
   $("choiceAccept").textContent = accept;
-  $("choiceAccept").className = "btn " + (danger ? "btn-danger" : "btn-cyan");
+  $("choiceAccept").className = "btn " + (danger ? "btn-danger" : "btn-accent");
   dialog.returnValue = "cancel";
   return new Promise((resolve) => {
     dialog.addEventListener("close", () => resolve(dialog.returnValue || "cancel"), { once: true });
@@ -121,46 +352,111 @@ function choose(title, message, accept, discard = "", danger = false) {
   });
 }
 
-async function restoreDraft() {
-  let draft;
-  try { draft = JSON.parse(localStorage.getItem(draftKey)); } catch (_) { return; }
-  if (!draft || draft.root !== state.root || draft.stem !== state.profileStem ||
-      !Array.isArray(draft.profile?.pages)) return;
-  const answer = await choose("恢复上次编辑？", "方案「" + draft.stem +
-    "」有未保存的内容。恢复后只在编辑器预览。", "恢复草稿", "放弃草稿");
-  if (answer === "accept") {
-    state.profile = draft.profile;
-    state.selectedIdx = Math.max(0, Math.min(draft.index || 0, state.profile.pages.length - 1));
-    setDirty(true, true);
-  } else if (answer === "discard") setDirty(false);
+// A deferred draft survives new edits, renames and even deletion of its source.
+// Recover into a copy so a later save cannot be rolled back accidentally.
+let exporting = false;
+let deferred = [];
+
+function drawDeferred() {
+  $("deferredBtn").classList.toggle("hidden", !deferred.length);
+  $("deferredBtn").textContent = "暂存草稿 (" + deferred.length + ")";
 }
 
-async function profileCommand(action, target = "") {
+function storeDeferred(next) {
+  deferred = next;
+  markDrafts();
+  drawDeferred();
+}
+
+async function reviewDeferred() {
+  const draft = deferred[0];
+  if (!draft || profileBusy) return;
+  const name = draft.stem.slice(0, 135) + "_恢复";
+  let target = name;
+  const existing = new Set(state.profiles.map(stem => stem.toLowerCase()));
+  for (let i = 2; existing.has(target.toLowerCase()); ++i) target = name + i;
+  const answer = await choose("暂存草稿", "「" + draft.stem + "」的草稿将恢复为「" +
+    target + "」，原方案保持不变。" + (deferred.length > 1 ? "取消后再次打开可查看下一份。" : ""),
+    "恢复为副本", "放弃草稿");
+  if (answer === "cancel" && deferred.length > 1) {
+    deferred.push(deferred.shift());
+    return;
+  }
+  if (answer === "discard" || (answer === "accept" && await profileCommand("copy", target, draft.profile))) {
+    try { storeDeferred(deferred.filter(item => item !== draft)); }
+    catch (err) { setStatus("未能移除已处理的草稿 · " + err, true); }
+  }
+}
+
+async function restoreDraft(liveDraft = null) {
+  let draft = draftFile.profiles[state.profileStem];
+  if (!draft && liveDraft) draft = { profile: liveDraft, index: 0 };
+  if (!Array.isArray(draft?.profile?.pages)) return;
+  if (JSON.stringify(draft.profile) === savedProfile) {
+    setDirty(false);
+    return;
+  }
+  const answer = await choose("恢复上次编辑？", "方案「" + state.profileStem +
+    "」有未保存的内容。恢复后会自动保存，可以撤销。取消后可在顶部「暂存草稿」中恢复为副本。", "恢复并保存", "放弃草稿");
+  if (answer === "accept") {
+    const before = snapshotEdit();
+    brightnessEdited = draft.profile.brightness !== state.profile.brightness;
+    state.profile = draft.profile;
+    state.selectedIdx = Math.max(0, Math.min(draft.index || 0, state.profile.pages.length - 1));
+    state.following = false;
+    scheduleEdit(before);
+  } else {
+    if (answer !== "discard") {
+      storeDeferred([...deferred, { stem: state.profileStem, profile: draft.profile }]);
+    }
+    if (state.dirty) {
+      await invoke("update_profile_live", { current: state.profileStem, profile: state.profile, updateBrightness: false });
+    }
+    setDirty(false);
+  }
+}
+
+async function profileCommand(action, target = "", copy = state.profile) {
   if (profileBusy) return false;
   profileBusy = true;
   const shell = document.querySelector(".app-shell");
   shell.inert = true;
   $("profileSubmit").disabled = true;
   try {
+    // Saving a copy is also the escape hatch for a read-only original.
+    // Restoring a deferred draft copies different content. It cannot rescue
+    // unsaved changes to the currently open profile.
+    const savingCopy = action === "copy" && copy === state.profile;
+    if (savingCopy && profileSave.error) {
+      clearTimeout(saveTimer);
+      clearTimeout(liveTimer);
+      await saveQueue;
+    } else if (!await flushSave() && !savingCopy) {
+      throw Error("当前方案保存失败，请重试或另存副本");
+    }
     const data = await invoke("profile_command", {
       current: state.profileStem, action, target,
-      profile: action === "save" || action === "copy" ? state.profile : null,
+      profile: action === "copy" ? copy : null,
     });
+    if (state.dirty) setDirty(false);
     state.profile = data.profile;
-    savedProfile = appliedProfile = JSON.stringify(state.profile);
+    brightnessEdited = false;
+    if (action !== "rename") state.status.runtime_brightness = state.profile.brightness;
+    savedProfile = JSON.stringify(state.profile);
+    liveChanged = false;
     state.profiles = data.profiles;
     state.profileStem = state.settings.last_profile = data.profile_stem;
     if (action === "load" || action === "delete") state.selectedIdx = 0;
     state.selectedIdx = Math.max(0, Math.min(state.selectedIdx, state.profile.pages.length - 1));
-    $("brightnessSlider").value = state.profile.brightness;
-    applyBrightnessPreviewFilter();
-    setDirty(false);
+    undoStack.length = 0;
+    lastInput = null;
+    $("undoBtn").disabled = true;
+    showSave("saved");
+    await restoreDraft();
     renderTopControls();
-    renderPlaylist();
-    renderInspector();
-    refreshThumbnails();
-    tickPreview();
-    const label = { load: "已切换方案", save: "已保存并应用", copy: "已另存副本并切换", rename: "已重命名", delete: "已移入回收目录，当前方案" };
+    renderEditor();
+    pollStatus();
+    const label = { load: "已切换方案", copy: "已另存副本并切换", rename: "已重命名", delete: "已移入回收目录，当前方案" };
     setStatus(label[action] + " · " + state.profileStem);
     return true;
   } catch (err) {
@@ -178,11 +474,10 @@ async function profileCommand(action, target = "") {
   }
 }
 
-async function resolveDraft(verb) {
-  if (!state.dirty) return true;
-  const action = await choose("保存当前方案？", "方案「" + state.profileStem +
-    "」有未保存的修改。放弃后将丢失这些修改。", "保存并" + verb, "不保存");
-  return action === "discard" || (action === "accept" && await profileCommand("save"));
+function manageProfiles() {
+  $("profileCurrent").textContent = "当前方案 · " + state.profileStem;
+  $("profileDialog").showModal();
+  profileMode("copy");
 }
 
 function profileMode(mode) {
@@ -197,12 +492,12 @@ function profileMode(mode) {
   $("profileNameField").classList.toggle("hidden", del);
   $("profileName").disabled = del;
   $("profileName").value = copy ? state.profileStem.slice(0, 157) + "_副本" : state.profileStem;
-  $("profileHint").textContent = copy ? "复制当前内容和草稿，切换到新方案。原文件保持不变。" :
+  $("profileHint").textContent = copy ? "复制当前编辑内容并切换到新方案。" :
     del ? (last ? "至少需要保留一个方案。" : "此方案将移入 profiles/.trash，并切换到另一个可用方案。") :
     "名称会同步更新为文件名，无需输入 .json。";
   $("profileSubmit").textContent = copy ? "创建并切换" : del ? "删除方案" : "确认重命名";
   $("profileSubmit").disabled = del && last;
-  $("profileSubmit").className = "btn " + (del ? "btn-danger" : "btn-cyan");
+  $("profileSubmit").className = "btn " + (del ? "btn-danger" : "btn-accent");
   if (!del) {
     $("profileName").focus();
     $("profileName").select();
@@ -210,16 +505,20 @@ function profileMode(mode) {
 }
 
 function wireProfiles() {
-  $("saveProfileBtn").onclick = () => profileCommand("save");
-  $("profileSelect").onchange = async (event) => {
+  $("undoBtn").onclick = undoEdit;
+  $("retryBtn").onclick = () => {
+    if (profileSave.error) flushSave();
+    if (todoError) commitTodo();
+    if (unreadableDrafts) retryDraftRead();
+    else if (draftError) flushDrafts();
+  };
+  $("deferredBtn").onclick = reviewDeferred;
+  $("saveCopyBtn").onclick = manageProfiles;
+  $("profileSelect").onchange = (event) => {
     const target = event.target.value;
     event.target.value = state.profileStem;
-    if (target !== state.profileStem && await resolveDraft("切换")) await profileCommand("load", target);
-  };
-  $("saveAsBtn").onclick = () => {
-    $("profileCurrent").textContent = "当前方案 · " + state.profileStem;
-    $("profileDialog").showModal();
-    profileMode("copy");
+    if (target === ":manage:") manageProfiles();
+    else if (target !== state.profileStem) profileCommand("load", target);
   };
   document.querySelectorAll("#profileActions [data-action]").forEach((b) => {
     b.onclick = () => profileMode(b.dataset.action);
@@ -229,9 +528,9 @@ function wireProfiles() {
     const mode = event.currentTarget.dataset.mode;
     const name = $("profileName").value.trim();
     if (mode === "delete") {
-      if (await choose("删除方案？", "确认移除「" + state.profileStem + "」？" +
-        (state.dirty ? "未保存的草稿也会丢失。" : ""), "移入回收目录", "", true) !== "accept") return;
-    } else if (mode === "rename" && !(await resolveDraft("重命名"))) return;
+      if (await choose("删除方案？", "确认移除「" + state.profileStem + "」？",
+        "移入回收目录", "", true) !== "accept") return;
+    }
     if (await profileCommand(mode, name)) $("profileDialog").close();
   };
   document.querySelectorAll("[data-dismiss]").forEach((b) => {
@@ -253,7 +552,13 @@ async function persistSetting(key, value) {
 }
 
 function schemaFor(typeId) {
-  return state.schemas.find((s) => s.type_id === typeId) || null;
+  const schema = state.schemas.find(s => s.type_id === typeId);
+  // A tray process can span New Year. Only the default changes, never a saved date.
+  if (typeId === "countdown") {
+    const field = schema?.fields.find(f => f.key === "target");
+    if (field) field.default = (new Date().getFullYear() + 1) + "-01-01 00:00";
+  }
+  return schema || null;
 }
 
 function currentPage() {
@@ -263,6 +568,7 @@ function currentPage() {
 function renderTopControls() {
   const sel = $("profileSelect");
   sel.innerHTML = "";
+  if (!state.profiles.includes(state.profileStem)) state.profiles.unshift(state.profileStem);
   for (const stem of state.profiles) {
     const opt = document.createElement("option");
     opt.value = stem;
@@ -271,6 +577,7 @@ function renderTopControls() {
     sel.appendChild(opt);
   }
 
+  sel.add(new Option("管理方案…", ":manage:"));
   sel.setAttribute("aria-label", "当前方案");
   sel.title = state.profileStem;
   const pSel = $("portSelect");
@@ -295,6 +602,33 @@ function renderTopControls() {
   $("statsText").textContent = `v${state.version}`;
 }
 
+function externalPath(value) {
+  return /^(?:[a-z]:|[\\/]|\.\.(?:[\\/]|$))/i.test(value.trim());
+}
+
+async function chooseMedia(title, folder = false, collect = true) {
+  try {
+    const path = await invoke(folder ? "pick_folder" : "pick_file", { title });
+    if (!path || !collect || !state.portable || !externalPath(path)) return path;
+    if (folder) {
+      const action = await choose("将相册带到便携版？",
+        "复制本层的图片到 data/media。之后播放副本，原目录的新照片不会自动加入。也可以保留链接，换电脑后重新指定位置。",
+        "复制图片", "只链接原目录");
+      if (action === "cancel") return null;
+      if (action === "discard") return path;
+    }
+    setStatus("正在复制素材到便携目录…");
+    const relative = await invoke("collect_media", { path, folder });
+    setStatus("已复制到 " + relative);
+    return relative;
+  } catch (err) {
+    const reason = "无法添加素材 · " + (err?.message || err);
+    if ($("settingsModal").open) $("settingsError").textContent = reason;
+    else setStatus(reason, true);
+    return null;
+  }
+}
+
 function renderThemePills() {
   const wrap = $("themePills");
   wrap.innerHTML = "";
@@ -310,9 +644,11 @@ function renderThemePills() {
     btn.className = "seg-btn" + (state.settings.theme === t.id ? " active" : "");
     btn.textContent = labels[t.id] || t.label;
     btn.title = t.label;
+    btn.dataset.theme = t.id;
+    btn.setAttribute("aria-pressed", String(state.settings.theme === t.id));
     btn.onclick = async () => {
       if (t.id === "wallpaper" && !state.settings.wallpaper_path) {
-        const picked = await invoke("pick_file", { title: "选择壁纸图片" });
+        const picked = await chooseMedia("选择壁纸图片");
         if (!picked) return;
         if (!(await persistSetting("wallpaper_path", picked))) return;
       }
@@ -326,16 +662,27 @@ function renderThemePills() {
 
   document.querySelectorAll("#fontPills .seg-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.font === state.settings.clock_font);
+    btn.setAttribute("aria-pressed", String(btn.dataset.font === state.settings.clock_font));
   });
 }
 
 function renderAutostart() {
   const st = state.autostart || {};
-  $("autostartToggle").checked = !!st.enabled;
+  $("autostartToggle").checked = !!st.enabled && !st.can_rebind && (!st.other_install || st.matches_current);
+  $("autostartToggle").disabled = !!(st.other_install || st.can_rebind);
+  $("rebindStartupBtn").classList.toggle("hidden", !st.can_rebind);
   const badge = $("autostartBadge");
   badge.className = "pill-state";
   badge.title = "";
-  if (st.disabled_by_windows) {
+  if (st.other_install) {
+    badge.textContent = st.error ? "读取受限" : "其他版本";
+    badge.title = st.error || "启动项由另一份程序管理。修改本页偏好不会更改它。";
+    if (st.error) badge.classList.add("warn");
+  } else if (st.can_rebind) {
+    badge.textContent = "原路径失效";
+    badge.title = "启动项指向旧位置，可重新绑定到当前程序。";
+    badge.classList.add("warn");
+  } else if (st.disabled_by_windows) {
     badge.textContent = "系统已禁用";
     badge.title = "请在任务管理器 → 启动应用中启用 Lumasync Studio";
     badge.classList.add("warn");
@@ -345,11 +692,14 @@ function renderAutostart() {
     badge.classList.add("warn");
   } else if (st.error) {
     badge.textContent = "受限";
+    badge.title = st.error;
     badge.classList.add("warn");
   } else {
     badge.textContent = "";
     badge.classList.add("hidden");
   }
+  $("settingsWarning").classList.toggle("hidden", !badge.classList.contains("warn"));
+  $("autostartHint").textContent = badge.title || "开关立即生效";
 }
 
 async function showDiagnostics() {
@@ -380,10 +730,11 @@ async function showDiagnostics() {
     $("diagnosticsTime").textContent = "检查于 " + new Date().toLocaleTimeString() + " · 进程 " + d.pid;
     row("当前版本", "v" + d.version + " · 构建 " + d.build);
     row("可执行文件", d.exe);
+    row(state.portable ? "便携数据" : "本机数据", state.root);
     row("内容程序", state.schemas.length + " 个");
     row("小屏输出", "428×140 · RGB565 · 2× 渲染" + (st.running ? " · " + st.chunks + " 块" : ""));
     row("小屏串口", port, st.connected ? "ok" : st.reconnecting ? "warn" : "");
-    row("播放状态", !st.running ? "已停止" : st.blanked ? "护屏中" : st.reconnecting ? "等待连接" :
+    row("播放状态", !st.running ? "已停止" : st.blanked ? frameLabel(st) : st.reconnecting ? "等待连接" :
       (st.locked ? "已锁页" : "轮播中") + " · 亮度 " + st.effective_brightness + "%");
     row("开机自启", auto, a.disabled_by_windows || a.error || (a.enabled && !a.matches_current) ? "warn" : "");
     row("系统托盘", d.tray_ready ? "图标已注册" : "图标不可用 · 使用任务栏", d.tray_ready ? "ok" : "warn");
@@ -427,12 +778,13 @@ function renderPlaylist() {
     card.draggable = true;
     card.title = "拖动或按 Ctrl+Shift+↑/↓ 排序";
     card.dataset.index = String(i);
+    card.dataset.pageId = pg.id;
     card.tabIndex = 0;
     card.setAttribute("role", "button");
     card.setAttribute("aria-pressed", String(i === state.selectedIdx));
     card.setAttribute(
       "aria-label",
-      `第 ${i + 1} 页，${pg.name}，${Number(pg.duration).toFixed(0)} 秒。回车选择，Ctrl+Shift+上/下调整顺序`,
+      `第 ${i + 1} 页，${pg.name}，${Number(pg.duration)} 秒。回车选择，Ctrl+Shift+上/下调整顺序`,
     );
 
     card.innerHTML = `
@@ -440,7 +792,8 @@ function renderPlaylist() {
       <div class="page-card-row">
         <span class="page-idx">${String(i + 1).padStart(2, "0")}</span>
         <span class="page-card-title">${pg.enabled === false ? "⏸ " : ""}${escapeHtml(pg.name)}</span>
-        <span class="page-dur">${Number(pg.duration).toFixed(0)}s</span>
+        <span class="playing-mark" hidden>播放中</span>
+        <span class="page-dur">${Number(pg.duration)}s</span>
       </div>
     `;
 
@@ -477,11 +830,13 @@ function renderPlaylist() {
 
     wrap.appendChild(card);
   });
+  updatePlayingMarkers();
 }
 
 function selectPage(index) {
   clearTimeout(editTimer);
   state.selectedIdx = index;
+  setPreviewMode(false);
   renderPlaylist();
   $("playlistContainer").querySelector(`[data-index="${index}"]`)?.focus();
   renderInspector();
@@ -491,11 +846,11 @@ function selectPage(index) {
 
 async function movePage(from, to) {
   if (from < 0 || to < 0 || from >= state.profile.pages.length || to >= state.profile.pages.length || from === to) return;
+  const before = snapshotEdit();
   const [moved] = state.profile.pages.splice(from, 1);
   state.profile.pages.splice(to, 0, moved);
   state.selectedIdx = to;
-  setDirty(true);
-  await liveStructure("已调整播放顺序");
+  liveStructure(before, "已调整播放顺序");
   $("playlistContainer").querySelector(`[data-index="${to}"]`)?.focus();
 }
 
@@ -517,6 +872,194 @@ function refreshWork(program) {
   refreshThumbnails();
 }
 
+const aiProviders = [
+  { id: "codex", name: "Codex", help: "在 Codex 设置的 Hooks 中审核并信任，再开启新会话。" },
+  { id: "gemini", name: "Gemini CLI", help: "重新启动 Gemini CLI 后，在新会话中检查事件。" },
+  { id: "antigravity", name: "Antigravity", help: "在 Antigravity 的 Hooks 中核对接入，必要时重启应用。" },
+];
+const aiLabels = {
+  configured: "已配置", moved: "原路径失效", partial: "配置不完整", off: "未接入", disabled: "Hooks 已停用",
+  hooks_disabled: "Hooks 已停用", other_install: "已由另一份程序接入", custom: "自定义接入",
+};
+const aiHints = {
+  moved: "原程序已移走。确认后仅更新本程序生成的 Hooks。",
+  disabled: "先在 Gemini 中启用 Hooks。", hooks_disabled: "先在 Gemini 中启用 Hooks。",
+  other_install: "配置指向另一份 Lumasync Studio。请在原程序中管理，以免重复接入。",
+  partial: "部分事件缺失。修复只补齐本程序缺少的事件。",
+  custom: "接入包含自定义配置，请在原工具中管理，以免覆盖其他操作。",
+};
+let aiActivityError = false;
+
+function drawAi() {
+  const summary = $("aiSummary");
+  if (summary) {
+    const ready = aiProviders.filter((p) => !p.error && p.config === "configured").length;
+    const issues = aiProviders.filter((p) => p.error || aiHints[p.config]).length;
+    const events = aiProviders.filter((p) => p.lastSeen);
+    const detail = aiActivityError ? "无法读取事件记录" : events.length ?
+      `已收到 ${events.length} 个来源的事件` : "尚未收到事件";
+    summary.title = events.map((p) => p.name).join("、");
+    summary.textContent = aiProviders.some(p => !p.config && !p.error) ? "正在检查…" :
+      `已配置 ${ready} 个${issues ? " · " + issues + " 个需检查" : ""} · ${detail}`;
+    summary.classList.toggle("warn", !!issues);
+  }
+  if (!$("aiDialog").open) return;
+  $("checkAiBtn").disabled = aiProviders.some((p) => p.busy);
+  for (const p of aiProviders) {
+    let row = $("ai-" + p.id);
+    if (!row) {
+      row = document.createElement("section");
+      row.className = "ai-source";
+      row.id = "ai-" + p.id;
+      row.dataset.provider = p.id;
+      row.innerHTML = '<header><strong></strong><span class="ai-config"></span><div class="ai-actions"></div></header><p class="ai-activity"></p><p class="ai-hint"></p>';
+      row.querySelector("strong").textContent = p.name;
+      $("aiRows").append(row);
+    }
+    const badge = row.querySelector(".ai-config");
+    badge.dataset.config = p.error ? "error" : p.config || "";
+    badge.textContent = p.busy ? "检查中…" : p.error ? (p.config ? "操作失败" : "无法读取") : aiLabels[p.config] || "尚未检查";
+    const activity = row.querySelector(".ai-activity");
+    activity.textContent = aiActivityError ? "无法读取事件记录" : p.lastSeen ?
+      "最近收到事件 · " + new Date(p.lastSeen).toLocaleString() : "本次运行尚未收到事件";
+    const hint = row.querySelector(".ai-hint");
+    hint.classList.toggle("form-error", !!p.error);
+    hint.textContent = p.error || aiHints[p.config] || (p.config === "configured" ? p.help : "");
+    const actions = row.querySelector(".ai-actions");
+    const key = [p.config, !!p.error, !!p.busy].join("/");
+    if (actions.dataset.key === key) continue;
+    actions.dataset.key = key;
+    actions.replaceChildren();
+    const button = (text, enable) => {
+      const el = document.createElement("button");
+      el.className = "btn " + (enable ? "btn-subtle" : "btn-ghost");
+      el.textContent = text;
+      el.setAttribute("aria-label", text + p.name);
+      el.disabled = !!p.busy;
+      el.onclick = async () => {
+        if (enable !== null) {
+          const message = p.config === "moved" ? "将此工具的用户级 Hooks 改为当前程序路径，所有项目共用。其他接入保持不变。" :
+            enable ? "将修改当前用户的全局 Hooks。所有项目都会发送工作状态和目录名。" :
+            "仅移除本程序添加的 Hooks。已有会话可能需要重启后生效。";
+          if (await choose(text + " " + p.name + "？", message, text, "", !enable) !== "accept") return;
+        }
+        await checkProvider(p, enable);
+      };
+      actions.append(el);
+    };
+    if (!p.error && p.config === "moved") button("重新绑定", true);
+    else if (p.error || !p.config || ["other_install", "hooks_disabled", "custom"].includes(p.config)) button("重新检查", null);
+    else {
+      if (p.config === "off" || p.config === "partial") button(p.config === "off" ? "接入" : "修复", true);
+      if (p.config !== "off") button("移除", false);
+    }
+  }
+}
+
+async function checkProvider(p, enable = null) {
+  if (p.busy) return;
+  p.busy = true;
+  drawAi();
+  try {
+    const config = await invoke("ai_hooks", { provider: p.id, enable, rebind: !!enable && p.config === "moved" });
+    if (!Object.hasOwn(aiLabels, config)) throw Error("无法识别接入状态");
+    p.config = config;
+    p.error = "";
+  } catch (err) {
+    if (enable === null) p.config = null;
+    p.error = String(err?.message || err);
+  } finally {
+    p.busy = false;
+    drawAi();
+  }
+}
+
+async function checkAi() {
+  for (const p of aiProviders) checkProvider(p);
+  try {
+    const events = await invoke("ai_sources");
+    aiActivityError = false;
+    for (const {provider, age_seconds} of events) {
+      const p = aiProviders.find((p) => p.id === provider);
+      if (p) p.lastSeen = Math.max(p.lastSeen || 0, Date.now() - age_seconds * 1000);
+    }
+  } catch (_) { aiActivityError = true; }
+  drawAi();
+}
+
+function openAiManager() {
+  $("aiDialog").showModal();
+  checkAi();
+}
+
+// The checklist belongs to the whole installation. A panel can disappear while
+// a save is in flight, so keep its draft and pending write outside the DOM.
+function updateTodoDraft(draft) {
+  todoDraft = draft;
+  todoError = "";
+  markDrafts();
+  paintSave();
+}
+
+let loadingTodos;
+async function loadTodos() {
+  if (todoItems) return todoItems;
+  loadingTodos ??= invoke("get_todos");
+  try { return todoItems ??= await loadingTodos; }
+  finally { loadingTodos = null; }
+}
+
+function writeTodos(next, undo = null, draft = null) {
+  if (todoWrite) return todoWrite;
+  todoWrite = (async () => {
+    try {
+      if (draft) {
+        const items = await loadTodos();
+        const title = draft.text.trim();
+        if (!title) throw Error("请输入待办标题，或按 Esc 取消");
+        const original = items.find(i => i.id === draft.id);
+        // Stable IDs also make a retry safe after a successful IPC response was lost.
+        if (original && original.title !== title && original.title !== draft.original) {
+          throw Error("原待办已变化，请核对后再编辑");
+        }
+        next = original ? items.map(i => i === original ? {...i, title} : i) :
+          [...items, {id:draft.id, title, done:false, pinned:false}];
+      }
+      await invoke("save_todos", {items:next});
+      todoItems = next;
+      todoUndo = undo;
+      if (draft && todoDraft === draft) updateTodoDraft(null);
+      refreshWork("todos");
+      return true;
+    } catch (err) {
+      const message = "待办保存失败 · " + (err?.message || err);
+      if (draft) todoError = message;
+      else setStatus(message + "，已恢复原列表", true);
+      return false;
+    } finally {
+      todoWrite = null;
+      todoView?.draw();
+      syncDirty();
+      paintSave();
+    }
+  })();
+  todoView?.lock();
+  syncDirty();
+  paintSave();
+  return todoWrite;
+}
+
+async function commitTodo() {
+  if (todoWrite && !await todoWrite) return false;
+  return !todoDraft || writeTodos(null, null, todoDraft);
+}
+
+async function saveAll() {
+  finishNumber(document.activeElement);
+  const [profile, todo] = await Promise.all([flushSave(), commitTodo()]);
+  return profile && todo;
+}
+
 async function renderWorkPanel(form, program) {
   const box = document.createElement("section");
   box.className = "field work-panel";
@@ -524,49 +1067,15 @@ async function renderWorkPanel(form, program) {
   box.oninput = box.oncompositionend = (e) => e.stopPropagation();
   try {
     if (program === "ai_status") {
-      const providers = [
-        ["codex", "Codex", "在 Codex 设置 → Hooks 中审核并信任，再开启新会话。"],
-        ["gemini", "Gemini CLI", "重新启动 Gemini CLI 后生效。"],
-        ["antigravity", "Antigravity", "在 Antigravity 的 Hooks 中核对，必要时重启应用。"],
-      ];
-      const hint = document.createElement("small");
-      hint.textContent = "接入会修改当前用户的全局 Hooks，显示项目目录名，不保存对话。";
-      const received = new Set(await invoke("ai_sources"));
-      for (const [provider, label, help] of providers) {
-        const row = document.createElement("div");
-        row.className = "ai-source";
-        row.innerHTML = '<strong></strong><span></span><button class="btn btn-subtle" disabled>接入</button>';
-        const [name, status, button] = row.children;
-        name.textContent = label;
-        status.dataset.provider = provider;
-        box.append(row);
-        let config;
-        async function sync(enable) {
-          button.disabled = true;
-          try {
-            config = await invoke("ai_hooks", { provider, enable });
-            const configured = config !== "off";
-            button.textContent = configured ? "移除" : "接入";
-            button.setAttribute("aria-label", button.textContent + label);
-            status.textContent = {disabled:"已禁用", partial:"配置不全", off:"未接入",
-              configured:received.has(provider) ? "已收事件" : "已配置"}[config];
-            status.dataset.config = config;
-            row.title = help;
-            if (enable !== null) hint.textContent = enable ? help : "已移除该接入。现有会话可能需要重启后生效。";
-          } catch (err) {
-            status.textContent = "配置异常";
-            hint.textContent = String(err);
-          } finally { button.disabled = !config; }
-        }
-        button.onclick = () => sync(config === "off");
-        await sync(null);
-      }
-      box.append(hint);
+      box.innerHTML = '<div class="ai-overview"><strong>AI 接入</strong><button class="btn btn-subtle" type="button">管理接入</button></div><p id="aiSummary" role="status">正在检查…</p>';
+      box.querySelector("button").onclick = openAiManager;
+      checkAi();
       return;
     }
-    let items = await invoke("get_todos");
-    let editing = null, undo = null, dragging = null, busy = false;
-    box.innerHTML = '<div class="todo-entry"><input class="text-input" maxlength="120" placeholder="添加待办，回车确认" aria-label="待办标题"><button class="btn btn-subtle">添加</button></div><div class="todo-list"></div><details><summary></summary><div></div></details><button class="btn btn-ghost" hidden>撤销删除</button><small>所有方案共用 · 修改立即保存并同步</small>';
+    await loadTodos();
+    if (!box.isConnected) return;
+    let editing = todoDraft?.original ? todoDraft.id : null, dragging = null;
+    box.innerHTML = '<div class="todo-entry"><input class="text-input" maxlength="120" placeholder="添加待办，回车确认" aria-label="待办标题"><button class="btn btn-subtle">添加</button></div><div class="todo-list"></div><details><summary></summary><div></div></details><button class="btn btn-ghost" hidden>撤销删除</button><small>所有方案共用 · 回车或 Ctrl+S 确认，Esc 取消</small>';
     const input = box.querySelector("input");
     const submit = box.querySelector("button");
     const restore = box.querySelector("button[hidden]");
@@ -578,49 +1087,50 @@ async function renderWorkPanel(form, program) {
       input.value = "";
       submit.textContent = "添加";
     }
-    async function save(next, deleted = null) {
-      if (busy) return false;
-      busy = true;
-      box.inert = true;
-      try {
-        await invoke("save_todos", {items:next});
-        if (editing && !next.some(item => item.id === editing)) reset();
-        undo = deleted;
-        items = next;
-        refreshWork("todos");
-        return true;
-      } catch (err) { setStatus(String(err), true); return false; }
-      finally { busy = box.inert = false; draw(); }
-    }
+    input.value = todoDraft?.text ?? "";
+    if (editing) submit.textContent = "确认";
+    input.oninput = () => {
+      const original = todoItems.find(i => i.id === editing)?.title;
+      const text = input.value;
+      updateTodoDraft(text === (original ?? "") ? null : {
+        id: editing || todoDraft?.id || crypto.randomUUID(), original, text,
+      });
+    };
     submit.onclick = async () => {
-      const title = input.value.trim();
-      if (!title || busy) return;
-      const next = editing ? items.map(i => i.id === editing ? {...i,title} : i)
-        : [...items, {id:crypto.randomUUID(), title, done:false, pinned:false}];
-      if (await save(next)) reset();
-      input.focus();
+      if (await commitTodo() && !todoDraft) reset();
+      if (input.isConnected) input.focus();
     };
     input.onkeydown = e => {
       if (e.isComposing) return;
-      if (e.key === "Enter") submit.click();
-      if (e.key === "Escape") reset();
+      if (e.key === "Enter") { e.preventDefault(); submit.click(); }
+      if (e.key === "Escape") { updateTodoDraft(null); reset(); }
     };
-    restore.onclick = () => undo && save(undo);
+    restore.onclick = () => todoUndo && writeTodos(todoUndo);
+    function requireConfirmed() {
+      if (!todoDraft) return true;
+      input.focus();
+      setStatus("请先按回车确认待办，或按 Esc 取消", true);
+      return false;
+    }
     function draw() {
       list.replaceChildren();
       history.replaceChildren();
-      restore.hidden = !undo;
+      box.inert = !!todoWrite;
+      if (!todoDraft) reset();
+      restore.hidden = !todoUndo;
+      const items = todoItems;
       for (const item of [...items].sort((a,b) => Number(b.pinned)-Number(a.pinned))) {
         const row = document.createElement("div");
         row.className = "todo-row";
         row.innerHTML = '<input type="checkbox" aria-label="完成"><button class="todo-title"></button><button class="todo-pin"></button><button title="删除" aria-label="删除">×</button>';
         const [check, title, pin, del] = row.children;
-        const toggle = key => save(items.map(i => i === item ? {...i,[key]:!i[key]} : i));
+        const toggle = key => writeTodos(items.map(i => i === item ? {...i,[key]:!i[key]} : i));
         check.checked = item.done;
         check.onchange = () => toggle("done");
         title.textContent = item.title;
         title.title = item.title + " · 点击编辑，拖动排序";
         title.onclick = () => {
+          if (!requireConfirmed()) return;
           editing = item.id;
           input.value = item.title;
           submit.textContent = "确认";
@@ -630,7 +1140,7 @@ async function renderWorkPanel(form, program) {
         pin.title = item.pinned ? "取消置顶" : "置顶";
         pin.hidden = item.done;
         pin.onclick = () => toggle("pinned");
-        del.onclick = () => save(items.filter(i => i !== item), items);
+        del.onclick = () => requireConfirmed() && writeTodos(items.filter(i => i !== item), items);
         row.draggable = !item.done;
         row.ondragstart = e => { dragging = item; e.dataTransfer.setData("text/plain", item.id); };
         row.ondragend = () => { dragging = null; };
@@ -642,22 +1152,28 @@ async function renderWorkPanel(form, program) {
           const rect = row.getBoundingClientRect();
           next.splice(next.indexOf(item) + Number(e.clientY > rect.top + rect.height/2), 0, {...dragging,pinned:item.pinned});
           dragging = null;
-          save(next);
+          writeTodos(next);
         };
         (item.done ? history : list).append(row);
       }
       details.hidden = !history.childElementCount;
       details.querySelector("summary").textContent = "已完成 (" + history.childElementCount + ")";
     }
+    todoView = { draw, lock: () => { box.inert = true; } };
     draw();
   } catch (err) { box.textContent = String(err); }
 }
 
 function renderInspector() {
+  todoView = null;
   const pg = currentPage();
   const form = $("inspectorForm");
   form.innerHTML = "";
-  originalSettings = pg && JSON.parse(savedProfile).pages.find((page) => page.id === pg.id)?.settings;
+  $("pageDurationInput").removeAttribute("aria-invalid");
+  paintSave();
+  originalSettings = { ...pg?.settings };
+  $("deletePageBtn").disabled = state.profile.pages.length <= 1;
+  document.querySelector(".inspector-meta").classList.toggle("hidden", !pg);
   $("clockOptions").classList.toggle("hidden", pg?.program !== "clock_weather");
   if (!pg) {
     $("inspectorDesc").textContent = "请点击左侧「＋ 添加内容」";
@@ -665,7 +1181,8 @@ function renderInspector() {
     return;
   }
   const schema = schemaFor(pg.program);
-  $("inspectorDesc").textContent = schema ? schema.name : "未找到该内容程序的定义";
+  $("inspectorDesc").textContent = "编辑第 " + (state.selectedIdx + 1) + " 页 · " +
+    (schema ? schema.name : "未找到该内容程序的定义");
   $("pageNameInput").value = pg.name || "";
   $("pageDurationInput").value = pg.duration ?? 8;
   $("pageEnabledInput").checked = pg.enabled !== false;
@@ -735,7 +1252,7 @@ function renderInspector() {
       bf.className = "btn btn-subtle";
       bf.textContent = "文件";
       bf.onclick = async () => {
-        const picked = await invoke("pick_file", { title: f.label });
+        const picked = await chooseMedia(f.label, false, pg.program === "gallery");
         if (picked && txt.isConnected) {
           txt.value = picked;
           captureEdit();
@@ -745,7 +1262,7 @@ function renderInspector() {
       bd.className = "btn btn-subtle";
       bd.textContent = "目录";
       bd.onclick = async () => {
-        const picked = await invoke("pick_folder", { title: f.label });
+        const picked = await chooseMedia(f.label, true, pg.program === "gallery");
         if (picked && txt.isConnected) {
           txt.value = picked;
           captureEdit();
@@ -759,6 +1276,15 @@ function renderInspector() {
       fieldEl.innerHTML = `<span>${escapeHtml(f.label)}</span><input type="${typeAttr}" ${stepAttr} class="text-input" data-key="${f.key}" value="${escapeHtml(val ?? "")}" />`;
     }
 
+    const control = fieldEl.querySelector("[data-key]");
+    if (control) control.setAttribute("aria-label", f.label);
+    if (control?.type === "number") {
+      if (Number.isFinite(f.min)) control.min = f.min;
+      if (Number.isFinite(f.max)) control.max = f.max;
+      control.step = f.type === "int" ? "1" : "any";
+      control.title = [f.min, f.max].filter(Number.isFinite).join(" – ");
+    }
+    fieldEl.querySelector(".color-picker")?.setAttribute("aria-label", "选择" + f.label);
     if (f.help) {
       const small = document.createElement("small");
       small.textContent = f.help;
@@ -768,12 +1294,34 @@ function renderInspector() {
   }
 }
 
+function boundedValue(el, integer = false) {
+  let n = el.valueAsNumber;
+  if (integer) n = Math.round(n);
+  if (el.min !== "") n = Math.max(Number(el.min), n);
+  if (el.max !== "") n = Math.min(Number(el.max), n);
+  return n;
+}
+
+function finishNumber(el) {
+  const page = currentPage();
+  if (!page || el?.type !== "number" || !el.closest(".inspector")) return;
+  const field = schemaFor(page.program)?.fields.find(f => f.key === el.dataset.key);
+  const saved = el === $("pageDurationInput") ? page.duration : page.settings[el.dataset.key] ?? field?.default;
+  if (el.valueAsNumber !== saved) {
+    el.value = saved ?? "";
+    setStatus("已按允许的范围调整为 " + el.value);
+  }
+  el.removeAttribute("aria-invalid");
+  paintSave();
+}
+
 function collectInspectorIntoCurrent() {
   const pg = currentPage();
   if (!pg) return;
   const schema = schemaFor(pg.program);
   pg.name = $("pageNameInput").value.trim() || pg.name;
-  pg.duration = Math.max(0.5, Number($("pageDurationInput").value) || 8);
+  const duration = boundedValue($("pageDurationInput"));
+  if (Number.isFinite(duration)) pg.duration = duration;
   pg.enabled = $("pageEnabledInput").checked;
   if (!pg.settings) pg.settings = {};
 
@@ -781,10 +1329,9 @@ function collectInspectorIntoCurrent() {
     // Keep omitted defaults implicit, including when an edit is reverted.
     for (const f of schema.fields) {
       const el = $("inspectorForm").querySelector(`[data-key="${f.key}"]`);
-      if (!el) continue;
+      if (!el || (el.type === "number" && !Number.isFinite(el.valueAsNumber))) continue;
       if (f.type === "bool") pg.settings[f.key] = !!el.checked;
-      else if (f.type === "int") pg.settings[f.key] = Math.round(Number(el.value) || 0);
-      else if (f.type === "float") pg.settings[f.key] = Number(el.value) || 0;
+      else if (el.type === "number") pg.settings[f.key] = boundedValue(el, f.type === "int");
       else pg.settings[f.key] = el.value;
       const implicit = pg.program === "ai_status" && f.key === "end_alerts" ? pg.settings.alerts ?? true : f.default;
       if (originalSettings && !(f.key in originalSettings) && pg.settings[f.key] === implicit) delete pg.settings[f.key];
@@ -795,7 +1342,10 @@ function collectInspectorIntoCurrent() {
 function applyBrightnessPreviewFilter() {
   const v = Number($("brightnessSlider").value) || 0;
   $("brightnessValue").textContent = `${v}%`;
-  const filter = 0.2 + 0.8 * (v / 100);
+  $("brightnessSlider").style.setProperty("--level", v + "%");
+  const level = state.following && showingFrame(state.status) && !sliding
+    ? state.status.effective_brightness ?? v : v;
+  const filter = 0.2 + 0.8 * (level / 100);
   $("previewImg").style.filter = `brightness(${filter.toFixed(2)})`;
   $("ambientGlow").style.opacity = String((0.03 + 0.16 * (v / 100)).toFixed(2));
 }
@@ -834,8 +1384,9 @@ async function refreshThumbnails(tick = false) {
     const key = thumbnailKey(pg);
     if (old && old.key !== key) thumbnails.delete(pg.id);
     if (old?.key === key && old.url && !img.hasAttribute("src")) img.src = old.url;
-    // The selected card is supplied by tickPreview, never a second render.
-    if (i === state.selectedIdx || (fresh && old.key === key)) return;
+    // The edit preview supplies its own thumbnail. A live notification must
+    // never replace the thumbnail of the selected editing target.
+    if ((!state.following && i === state.selectedIdx) || (fresh && old.key === key)) return;
     const rect = img.getBoundingClientRect();
     if (rect.bottom <= viewport.top || rect.top >= viewport.bottom) return;
     const item = { id: pg.id, key, pending: true, url: old?.key === key ? old.url : null };
@@ -848,7 +1399,7 @@ async function refreshThumbnails(tick = false) {
     pending.forEach(({ item }, i) => {
       if (thumbnails.get(item.id) !== item) return;
       const index = state.profile.pages.findIndex((p) => p.id === item.id);
-      if (index < 0 || index === state.selectedIdx || thumbnailKey(state.profile.pages[index]) !== item.key || !urls[i]) {
+      if (index < 0 || (!state.following && index === state.selectedIdx) || thumbnailKey(state.profile.pages[index]) !== item.key || !urls[i]) {
         thumbnails.delete(item.id);
         return;
       }
@@ -868,23 +1419,109 @@ async function refreshThumbnails(tick = false) {
 let previewRevision = null;
 let previewUrl = null;
 let previewRequest = 0;
-document.addEventListener("visibilitychange", () => {
+let statusRequest = 0;
+let followRevision = 0;
+
+function showingFrame(st) {
+  return !!(st.running && st.connected && !st.blanked && st.frame_revision);
+}
+
+function updatePlayingMarkers() {
+  const st = state.status;
+  const id = showingFrame(st) && !st.overlay ? st.displayed_page_id : null;
+  for (const card of $("playlistContainer").children) {
+    const playing = !!id && card.dataset.pageId === id;
+    if (card.classList.contains("playing") === playing) continue;
+    card.classList.toggle("playing", playing);
+    if (playing) card.setAttribute("aria-current", "true");
+    else card.removeAttribute("aria-current");
+    card.querySelector(".playing-mark").hidden = !playing;
+  }
+}
+
+function updateRunButton() {
+  const empty = !state.status.running && !state.profile.pages.some(p => p.enabled);
+  $("toggleRunBtn").disabled = !!state.status.unavailable || empty;
+  $("toggleRunBtn").title = empty ? "请先启用至少一个轮播页面" : "";
+  if (!state.status.running) $("toggleRunBtn").textContent = empty ? "请先启用页面" : "▶ 开始轮播";
+}
+
+function frameLabel(st) {
+  if (st.unavailable) return "暂时无法读取小屏状态";
+  if (!st.running) return "轮播已停止";
+  if (!st.connected) return "等待小屏连接";
+  if (st.blanked && st.no_pages) return "无启用页 · 已熄屏";
+  if (st.blanked && st.waiting_content) return "等待可用内容 · 已熄屏";
+  if (st.blanked) return st.brightness === 0 ? "亮度为零 · 已熄屏" : "护屏中 · 已熄屏";
+  if (st.overlay) return "正在插播";
+  if (!st.active_page_id && !st.frame_revision) return "没有参与轮播的页面";
+  if (!showingFrame(st)) return "等待首帧";
+  return st.displayed_page_name || "未命名页面";
+}
+
+function syncPreviewTitle() {
+  const follow = state.following;
+  const title = follow ? "轮播画面" : "正在编辑 · " + (currentPage()?.name || "空方案");
+  if ($("previewTitle").textContent === title) return;
+  for (const [button, active] of [[$("editPreviewBtn"), !follow], [$("followBtn"), follow]]) {
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+  $("previewTitle").textContent = title;
+  $("previewTitle").title = title;
+  $("previewImg").alt = follow ? "小屏轮播画面" : "编辑预览";
+}
+
+function showPreviewEmpty(message) {
+  $("previewImg").removeAttribute("src");
+  $("previewEmpty").textContent = message;
+  $("previewEmpty").classList.remove("hidden");
+}
+
+function setPreviewMode(follow) {
+  if (state.following === follow) return;
+  state.following = follow;
+  followRevision = 0;
+  previewRevision = previewUrl = null;
+  ++previewRequest;
+  clearTimeout(state.previewTimer);
+  syncPreviewTitle();
+  applyBrightnessPreviewFilter();
+  const placeholder = !follow && thumbnails.get(currentPage()?.id)?.url;
+  if (placeholder) {
+    $("previewImg").src = placeholder;
+    $("previewEmpty").classList.add("hidden");
+  } else showPreviewEmpty(follow ? "等待读取轮播画面" : "正在生成预览");
+}
+
+function choosePreview(follow) {
+  setPreviewMode(follow);
   tickPreview();
+  refreshThumbnails();
+  pollStatus();
+}
+
+document.addEventListener("visibilitychange", () => {
   clearTimeout(state.statusTimer);
-  if (!document.hidden) {
+  if (document.hidden) {
+    ++statusRequest;
+    if (state.dirty && !profileBusy) flushSave();
+  } else {
     refreshThumbnails();
     pollStatus();
   }
+  tickPreview();
 });
 
 async function tickPreview() {
   const request = ++previewRequest;
   clearTimeout(state.previewTimer);
-  if (document.hidden) return;
+  syncPreviewTitle();
+  if (document.hidden || state.following) return;
   const pg = currentPage();
   if (!pg) {
     previewRevision = previewUrl = null;
-    $("previewImg").removeAttribute("src");
+    showPreviewEmpty("添加内容后即可预览");
     return;
   }
   try {
@@ -893,6 +1530,7 @@ async function tickPreview() {
     if (res.data_url) {
       previewUrl = res.data_url;
       $("previewImg").src = previewUrl;
+      $("previewEmpty").classList.add("hidden");
     }
     previewRevision = res.revision;
     // A deduplicated reply reuses the previous frame, even after a page switch.
@@ -907,32 +1545,79 @@ async function tickPreview() {
     $("ambientGlow").style.background = res.accent;
     state.previewTimer = setTimeout(tickPreview, Math.max(1, Math.min(res.refresh_ms, 60000)));
   } catch (e) {
-    if (request === previewRequest) state.previewTimer = setTimeout(tickPreview, 1000);
+    if (request !== previewRequest) return;
+    previewRevision = previewUrl = null;
+    showPreviewEmpty("暂时无法生成预览，正在重试");
+    state.previewTimer = setTimeout(tickPreview, 1000);
   }
 }
 
 async function pollStatus() {
+  const request = ++statusRequest;
+  clearTimeout(state.statusTimer);
+  if (document.hidden) return;
+  const follow = state.following;
+  let delay = 1500;
   try {
-    const st = await invoke("get_live_status");
+    const { data_url, ...st } = await invoke("get_live_status", { revision: follow ? followRevision : null });
+    if (request !== statusRequest) return;
+    const old = state.status;
     state.status = st;
+    if (!brightnessEdited && !sliding && !profileBusy && st.runtime_brightness != null &&
+      Number($("brightnessSlider").value) !== st.runtime_brightness) {
+      $("brightnessSlider").value = st.runtime_brightness;
+      applyBrightnessPreviewFilter();
+    }
+    if (st.running) delay = follow ? (old.frame_revision !== st.frame_revision ? 120 : 400) : 650;
+    if (follow && state.following) {
+      if (!showingFrame(st)) {
+        followRevision = 0;
+        showPreviewEmpty(frameLabel(st));
+      } else if (data_url) {
+        followRevision = st.frame_revision;
+        $("previewImg").src = data_url;
+        $("previewEmpty").classList.add("hidden");
+        const card = state.profile.pages.findIndex((p) => p.id === st.displayed_page_id);
+        if (!st.overlay && card >= 0 && !state.dirty) {
+          const img = $("thumb-" + card);
+          if (img) img.src = data_url;
+          const pg = state.profile.pages[card];
+          thumbnails.set(pg.id, { key: thumbnailKey(pg), url: data_url, next: performance.now() + thumbnailInterval });
+        }
+      }
+      if (old.effective_brightness !== st.effective_brightness) applyBrightnessPreviewFilter();
+    }
+    updatePlayingMarkers();
+    $("followBtn").disabled = !st.running;
+    $("followBtn").title = st.running ? "查看最近成功发送的画面" : "开始轮播后可跟随小屏";
+    if (!st.running && state.following) {
+      setPreviewMode(false);
+      tickPreview();
+    }
     const led = $("connLed");
     const bezelLed = $("bezelLed");
     const runBtn = $("toggleRunBtn");
     led.className = "status-led";
-    bezelLed.classList.toggle("live", !!st.running && !!st.connected);
+    bezelLed.classList.toggle("live", showingFrame(st));
+    $("activeBroadcastLabel").textContent = "小屏 · " + frameLabel(st) +
+      (showingFrame(st) && !st.overlay && st.locked ? "（已锁定）" : "") +
+      (showingFrame(st) && st.effective_brightness < st.brightness ? " · 护屏降亮至 " + st.effective_brightness + "%" : "");
+    $("activeBroadcastLabel").title = $("activeBroadcastLabel").textContent;
 
-    runBtn.disabled = false;
+    updateRunButton();
     $("pageNav").classList.toggle("hidden", !st.running);
+    for (const button of $("pageNav").children) button.disabled = st.no_pages || !st.active_page_id;
     $("pushOnceBtn").classList.toggle("hidden", !!st.running);
     $("pushPosterBtn").classList.toggle("hidden", !!st.running);
     $("testNotifyBtn").classList.toggle("hidden", !st.running);
-    $("testNotifyBtn").disabled = !st.connected || !!st.blanked;
+    $("testNotifyBtn").disabled = !st.connected || !!st.blanked || !!st.no_pages;
     if (st.running) {
       runBtn.textContent = "■ 停止轮播";
       runBtn.classList.add("stop");
       if (st.blanked) {
         led.classList.add("cyan");
-        $("connTitle").textContent = "护屏熄屏中";
+        $("connTitle").textContent = st.no_pages ? "无启用页" : st.waiting_content ? "等待内容" :
+          st.brightness === 0 ? "亮度为零" : "护屏熄屏中";
         $("connSub").textContent = st.port || "零亮度";
       } else if (st.connected) {
         led.classList.add("ok");
@@ -943,10 +1628,7 @@ async function pollStatus() {
         $("connTitle").textContent = "断开 · 正在重连";
         $("connSub").textContent = st.error || "重试中…";
       }
-      $("activeBroadcastLabel").textContent = st.blanked ? "护屏中" : !st.connected ? "等待连接" :
-        st.active_page_name ? `小屏当前显示 · ${st.active_page_name}${st.locked ? "（已锁定）" : ""}` : "准备播放";
     } else {
-      runBtn.textContent = "▶ 开始轮播";
       runBtn.classList.remove("stop");
       if (st.error) {
         led.classList.add("err");
@@ -955,16 +1637,29 @@ async function pollStatus() {
         $("connTitle").textContent = "待机";
       }
       $("connSub").textContent = state.settings.port || "自动检测";
-      $("activeBroadcastLabel").textContent = "待机";
     }
     $("connSub").title = $("connSub").textContent;
     const lockBtn = $("lockPageBtn");
     lockBtn.classList.toggle("active", !!st.locked);
-    lockBtn.textContent = st.locked ? "🔒 已锁定当前页" : "🔓 锁定当前页";
-  } catch (_) {}
+    lockBtn.textContent = st.locked ? "解锁页面" : "锁定页面";
+    lockBtn.setAttribute("aria-pressed", String(!!st.locked));
+  } catch (err) {
+    if (request !== statusRequest) return;
+    state.status = { ...state.status, connected: false, unavailable: true };
+    $("connLed").className = "status-led warn";
+    $("connTitle").textContent = "状态暂不可用";
+    $("connSub").textContent = "正在重试";
+    $("bezelLed").classList.remove("live");
+    $("activeBroadcastLabel").textContent = frameLabel(state.status);
+    $("toggleRunBtn").disabled = true;
+    for (const button of $("pageNav").children) button.disabled = true;
+    $("testNotifyBtn").disabled = true;
+    updatePlayingMarkers();
+    followRevision = 0;
+    if (state.following) showPreviewEmpty(frameLabel(state.status));
+  }
   refreshThumbnails(true);
-  clearTimeout(state.statusTimer);
-  if (!document.hidden) state.statusTimer = setTimeout(pollStatus, state.status.running ? 750 : 1500);
+  if (!document.hidden) state.statusTimer = setTimeout(pollStatus, delay);
 }
 
 async function saveSettingsSilent() {
@@ -972,7 +1667,13 @@ async function saveSettingsSilent() {
   state.settings = res.settings;
   state.autostart = res.autostart;
   renderAutostart();
-  return res.autostart_update_error || null;
+  const warnings = [];
+  if (res.autostart_update_error) warnings.push("开机自启参数更新失败 · " + res.autostart_update_error);
+  if (res.api_update_error || (res.settings.local_api_enabled && res.api_port !== res.settings.local_api_port)) {
+    warnings.push("本地 API 未启动 · " + (res.api_update_error || "未监听指定端口") + "。请更换端口或重新保存。");
+  }
+  state.apiPort = res.api_port;
+  return warnings.join(" ");
 }
 
 function openAddModal() {
@@ -1006,14 +1707,15 @@ function openAddModal() {
     list.appendChild(btn);
   }
   if (state.catalogSelected) showDetail(state.catalogSelected);
-  $("addModal").classList.remove("hidden");
+  $("addModal").showModal();
 }
 
 async function confirmAddProgram() {
-  const s = state.catalogSelected;
+  const s = schemaFor(state.catalogSelected?.type_id);
   if (!s) return;
   const settings = {};
   for (const f of s.fields) settings[f.key] = f.default;
+  const before = snapshotEdit();
   state.profile.pages.push({
     id: `${s.type_id}_${Date.now()}`,
     name: s.name,
@@ -1023,9 +1725,9 @@ async function confirmAddProgram() {
     settings,
   });
   state.selectedIdx = state.profile.pages.length - 1;
-  $("addModal").classList.add("hidden");
-  setDirty(true);
-  await liveStructure(`已添加内容程序 · ${s.name}`);
+  $("addModal").close();
+  liveStructure(before, `已添加内容程序 · ${s.name}`);
+  $("playlistContainer").querySelector(".selected")?.scrollIntoView({ block: "nearest" });
 }
 
 function updateSettingsFields() {
@@ -1036,7 +1738,73 @@ function updateSettingsFields() {
   $("setApiPort").closest(".inline-fields").classList.toggle("hidden", !$("setApiEnabled").checked);
 }
 
+function validateSettings() {
+  const fields = $("settingsModal").querySelectorAll('input[type="number"], #setNightStart, #setNightEnd');
+  for (const el of fields) {
+    const numeric = el.type === "number";
+    const valid = numeric ? el.value !== "" && el.validity.valid :
+      /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(el.value.trim());
+    if (valid) continue;
+    if (el.closest(".hidden")) {
+      const key = {setLockBright:"lock_brightness", setIdleBright:"idle_brightness",
+        setNightStart:"night_start", setNightEnd:"night_end", setNightBright:"night_brightness",
+        setApiPort:"local_api_port"}[el.id];
+      el.value = state.settings[key] ?? (numeric ? el.id === "setApiPort" ? 18428 : 0 :
+        el.id === "setNightStart" ? "23:00" : "07:00");
+      continue;
+    }
+    $("settingsError").textContent = numeric
+      ? "请填写 " + el.min + " 到 " + el.max + " 之间的整数"
+      : "夜间时间请使用 24 小时制，例如 23:00";
+    el.focus();
+    return false;
+  }
+  $("settingsError").textContent = "";
+  return true;
+}
+
+let settingsChanged = false;
+
+async function exportPortable() {
+  if (exporting || profileBusy) return;
+  const result = $("exportResult");
+  const report = (message, error = false) => {
+    result.hidden = false;
+    result.textContent = message;
+    result.classList.toggle("err", error);
+  };
+  if (settingsChanged) {
+    report("偏好有未保存的修改，请先点「保存并生效」，再导出。", true);
+    return;
+  }
+  exporting = true;
+  syncDirty();
+  const dialog = $("settingsModal");
+  dialog.inert = true;
+  try {
+    report("正在检查已保存的内容…");
+    if (todoWrite && !await todoWrite) throw Error("待办仍在等待重试");
+    if (!await flushSave()) throw Error("请先解决方案保存错误");
+    if (!await flushDrafts()) throw Error(draftError || "请先解决草稿保存错误");
+    report("请选择保存位置。写入后将自动校验文件。");
+    const data = await invoke("export_portable");
+    if (data) report(`已导出 ${data.profiles} 个方案、${data.images} 张素材 · ${data.path}`);
+    else result.hidden = true;
+  } catch (err) {
+    report("未能导出 · " + (err?.message || err), true);
+  } finally {
+    dialog.inert = false;
+    exporting = false;
+    syncDirty();
+  }
+}
+
 function openSettingsModal() {
+  settingsChanged = false;
+  $("dataHeading").textContent = state.portable ? "便携模式" : "本机数据";
+  $("dataLocation").textContent = state.portable ? "数据保存在程序旁的 data 文件夹。请先退出程序，再复制整个文件夹。" : "将当前内容和程序一起打包，解压后即可使用。";
+  $("dataLocation").title = state.root;
+  $("exportResult").hidden = true;
   const s = state.settings;
   $("setMinTray").checked = !!s.minimize_to_tray;
   $("setStartMin").checked = !!s.start_minimized;
@@ -1055,13 +1823,17 @@ function openSettingsModal() {
   $("setApiEnabled").checked = !!s.local_api_enabled;
   $("setApiPort").value = s.local_api_port ?? 18428;
   $("pluginResult").textContent = "";
+  $("settingsError").textContent = s.local_api_enabled && state.apiPort !== s.local_api_port
+    ? "本地 API 未启动，请检查端口后重新保存。" : "";
   updateSettingsFields();
-  $("settingsModal").classList.remove("hidden");
+  $("settingsModal").showModal();
+  $("settingsModal").querySelector(".settings-body").scrollTop = 0;
 }
 
 async function handleAutostartToggle() {
   const desired = $("autostartToggle").checked;
   const previousEnabled = !!state.autostart.enabled;
+  $("autostartToggle").disabled = true;
   try {
     const st = await invoke("set_autostart", { enabled: desired, method: "registry" });
     state.autostart = st;
@@ -1073,60 +1845,104 @@ async function handleAutostartToggle() {
     } catch (refreshErr) {
       state.autostart.enabled = previousEnabled;
       renderAutostart();
-      setStatus(`无法刷新开机自启状态：${refreshErr?.message || refreshErr}`, true);
+      $("autostartHint").textContent = "无法刷新开机自启状态 · " + (refreshErr?.message || refreshErr);
       return;
     }
     if (desired && err?.permission_denied && !state.autostart.enabled) {
       $("autostartErrText").textContent = err.message || "[WinError 5] 拒绝访问";
-      $("autostartModal").classList.remove("hidden");
+      $("autostartModal").showModal();
     } else {
-      setStatus(`开机自启设置失败：${err?.message || err}`, true);
+      $("autostartHint").textContent = "开机自启设置失败 · " + (err?.message || err);
     }
+  } finally {
+    $("autostartToggle").disabled = !!(state.autostart.other_install || state.autostart.can_rebind);
   }
 }
 
-async function requestQuit() {
-  if (profileBusy) return;
-  if (state.dirty) {
-    if (!(await resolveDraft("退出"))) return;
-  } else if (await choose("退出程序？", state.status.running ?
-    "轮播会停止，串口将释放。小屏保留最后一帧。" : "将关闭编辑器和托盘菜单。", "退出程序", "", true) !== "accept") return;
-
-  const dirty = state.dirty;
+async function finishEditor(quit) {
+  if (profileBusy || exporting || $("choiceDialog").open) return;
+  if (quit && await choose("退出程序？", state.status.running ?
+    "将保存方案并停止轮播。小屏保留最后一帧。" : "将保存方案并关闭编辑器和托盘菜单。", "退出程序", "", true) !== "accept") return;
+  profileBusy = true;
+  const shell = document.querySelector(".app-shell");
+  shell.inert = true;
   try {
-    if (dirty) setDirty(false);
-    await invoke("quit_studio");
+    if (todoWrite) await todoWrite;
+    if (todoDraft) {
+      const choice = await choose("待办尚未确认", "确认保存这条待办？“取消”会返回编辑器。",
+        "保存待办", "放弃输入");
+      if (choice === "cancel") return;
+      if (choice === "discard") { updateTodoDraft(null); todoView?.draw(); }
+      else if (!await commitTodo()) return;
+    }
+    if (!await flushSave()) {
+      if (!quit) return;
+      const hasDraft = await flushDrafts() && !!draftFile.profiles[state.profileStem];
+      if (!hasDraft || await choose("方案保存失败", "当前修改已暂存到本机。下次打开此方案时可以恢复。",
+        "保留草稿并退出", "", true) !== "accept") return;
+    }
+    if (draftPending && !await flushDrafts()) return;
+    await dirtySignal;
+    await invoke(quit ? "quit_studio" : "close_saved_editor");
   } catch (err) {
-    if (dirty) setDirty(true, true);
-    setStatus("退出失败 · " + (err?.message || err), true);
+    setStatus("关闭失败 · " + (err?.message || err), true);
+  } finally {
+    profileBusy = false;
+    shell.inert = false;
   }
 }
 
 function wireEvents() {
-  $("exitBtn").onclick = requestQuit;
+  $("exitBtn").onclick = () => finishEditor(true);
   $("playlistContainer").addEventListener("scrollend", () => refreshThumbnails());
-  $("settingsModal").addEventListener("input", updateSettingsFields);
+  $("settingsModal").addEventListener("input", (event) => {
+    if (event.target !== $("autostartToggle")) settingsChanged = true;
+    updateSettingsFields();
+  });
+  $("settingsModal").addEventListener("cancel", e => { if (exporting) e.preventDefault(); });
+  $("exportPortableBtn").onclick = exportPortable;
+  $("rebindStartupBtn").onclick = async () => {
+    if (!state.autostart.can_rebind) return;
+    if (await choose("重新绑定开机自启？", "将当前用户的旧启动项改为这份程序。启动方式保持不变，移动程序后需再次绑定。",
+      "重新绑定") !== "accept") return;
+    $("rebindStartupBtn").disabled = true;
+    try {
+      state.autostart = await invoke("set_autostart", {enabled:true, method:"rebind"});
+      renderAutostart();
+    } catch (e) { $("autostartHint").textContent = e?.message || String(e); }
+    finally { $("rebindStartupBtn").disabled = false; }
+  };
   const connection = $("connection");
   document.addEventListener("pointerdown", (e) => {
     if (!connection.contains(e.target)) connection.open = false;
   });
   connection.ontoggle = () => { $("portResult").textContent = ""; };
-  document.querySelectorAll("[data-close]").forEach((btn) => {
-    btn.onclick = () => $(btn.dataset.close).classList.add("hidden");
-  });
-
   wireProfiles();
   $("diagnoseBtn").onclick = showDiagnostics;
   $("refreshDiag").onclick = showDiagnostics;
   const inspector = document.querySelector(".inspector");
   inspector.addEventListener("input", captureEdit);
   inspector.addEventListener("compositionend", captureEdit);
-  window.__TAURI__.event?.listen("editor-quit-request", requestQuit);
-  window.__TAURI__.event?.listen("ai-update", ({payload}) => {
-    for (const status of document.querySelectorAll(".ai-source [data-config='configured']")) {
-      if (status.dataset.provider === payload) status.textContent = "已收事件";
+  inspector.addEventListener("focusout", e => finishNumber(e.target));
+  inspector.addEventListener("change", ({ target }) => {
+    if (!currentPage() || target.closest(".work-panel")) return;
+    if (target === $("pageNameInput")) target.value = currentPage().name;
+    finishNumber(target);
+  });
+  $("editPreviewBtn").onclick = () => choosePreview(false);
+  $("followBtn").onclick = () => choosePreview(true);
+  $("manageAiBtn").onclick = openAiManager;
+  $("checkAiBtn").onclick = checkAi;
+  window.__TAURI__.event?.listen("editor-quit-request", () => finishEditor(true));
+  window.__TAURI__.event?.listen("editor-close-request", () => finishEditor(false));
+  window.__TAURI__.event?.listen("ai-update", ({ payload }) => {
+    const source = aiProviders.find((p) => p.id === payload.provider);
+    if (source) {
+      source.lastSeen = Date.now();
+      aiActivityError = false;
+      drawAi();
     }
-    refreshWork("ai_status");
+    if (payload.changed) refreshWork("ai_status");
   });
 
   $("rescanBtn").onclick = async () => {
@@ -1153,27 +1969,27 @@ function wireEvents() {
   $("autostartToggle").onchange = handleAutostartToggle;
 
   $("useStartupFolderBtn").onclick = async () => {
-    $("autostartModal").classList.add("hidden");
+    $("autostartModal").close();
     try {
       const st = await invoke("set_autostart", { enabled: true, method: "startup_folder" });
       state.autostart = st;
       renderAutostart();
-      setStatus("已通过启动文件夹快捷方式开启开机自启");
+      $("autostartHint").textContent = "已通过启动文件夹快捷方式开启开机自启";
     } catch (err) {
       try {
         state.autostart = await invoke("get_autostart_status");
       } catch (_) {}
       renderAutostart();
-      setStatus(`启动文件夹设置失败：${err?.message || err}`, true);
+      $("autostartHint").textContent = "启动文件夹设置失败 · " + (err?.message || err);
     }
   };
   $("prepareDragShortcutBtn").onclick = async () => {
-    $("autostartModal").classList.add("hidden");
+    $("autostartModal").close();
     try {
       const msg = await invoke("prepare_drag_shortcut");
-      setStatus(msg);
+      $("autostartHint").textContent = msg;
     } catch (err) {
-      setStatus(String(err), true);
+      $("autostartHint").textContent = String(err);
     }
   };
 
@@ -1196,19 +2012,28 @@ function wireEvents() {
     }
     if (await choose("删除页面？", "将从播放列表移除「" + currentPage().name + "」。",
       "删除页面", "", true) !== "accept") return;
+    const before = snapshotEdit();
     state.profile.pages.splice(state.selectedIdx, 1);
     state.selectedIdx = Math.min(state.selectedIdx, state.profile.pages.length - 1);
-    setDirty(true);
-    await liveStructure("已删除页面");
+    liveStructure(before, "已删除页面");
   };
 
 
   $("toggleRunBtn").onclick = async () => {
-    if (state.status.running) {
-      await invoke("stop_broadcast");
-      await pollStatus();
-    } else {
-      await invoke("start_broadcast", { port: state.settings.port || null });
+    $("toggleRunBtn").disabled = true;
+    try {
+      if (state.status.running) {
+        await invoke("stop_broadcast");
+        setPreviewMode(false);
+        tickPreview();
+      } else {
+        if (!state.profile.pages.some(p => p.enabled) || !await flushSave()) return;
+        await invoke("start_broadcast", { port: state.settings.port || null });
+        setPreviewMode(true);
+      }
+    } catch (err) {
+      setStatus("轮播操作失败 · " + (err?.message || err), true);
+    } finally {
       await pollStatus();
     }
   };
@@ -1216,7 +2041,6 @@ function wireEvents() {
   $("pushOnceBtn").onclick = async () => {
     const pg = currentPage();
     if (!pg) return;
-    collectInspectorIntoCurrent();
     try {
       const msg = await invoke("push_page_once", {
         page: pg,
@@ -1263,20 +2087,21 @@ function wireEvents() {
   $("nextPageBtn").onclick = () => invoke("nav_page", { direction: "next" });
   $("lockPageBtn").onclick = () => invoke("set_page_lock", { locked: !state.status.locked });
 
-  $("brightnessSlider").oninput = applyBrightnessPreviewFilter;
-  $("applyBrightnessBtn").onclick = async () => {
-    const v = Number($("brightnessSlider").value);
-    try {
-      await invoke("set_brightness", { value: v });
-      state.profile.brightness = v;
-      const applied = JSON.parse(appliedProfile);
-      applied.brightness = v;
-      appliedProfile = JSON.stringify(applied);
-      refreshDraftState();
-      setStatus(state.status.running ? "亮度已设置" : "亮度将在下次上屏时生效");
-    } catch (err) {
-      setStatus(String(err), true);
-    }
+  $("brightnessSlider").oninput = () => {
+    sliding = true;
+    applyBrightnessPreviewFilter();
+  };
+  $("brightnessSlider").onpointerup = $("brightnessSlider").onpointercancel = () => {
+    // Returning to the starting value produces no change event.
+    sliding = false;
+  };
+  $("brightnessSlider").onchange = () => {
+    sliding = false;
+    brightnessEdited = true;
+    const before = snapshotEdit();
+    state.profile.brightness = Number($("brightnessSlider").value);
+    scheduleEdit(before, $("brightnessSlider"), 0);
+    if (!state.status.running) setStatus("下次上屏时使用所选亮度");
   };
 
   document.querySelectorAll("#focusBar [data-focus]").forEach((btn) => {
@@ -1290,8 +2115,11 @@ function wireEvents() {
   });
 
   $("pickWallpaperBtn").onclick = async () => {
-    const p = await invoke("pick_file", { title: "选择壁纸图片" });
-    if (p) $("setWallpaper").value = p;
+    const p = await chooseMedia("选择壁纸图片");
+    if (p) {
+      $("setWallpaper").value = p;
+      settingsChanged = true;
+    }
   };
   $("testNotifyBtn").onclick = async () => {
     try {
@@ -1302,6 +2130,9 @@ function wireEvents() {
     }
   };
   $("saveSettingsBtn").onclick = async () => {
+    if (!validateSettings()) return;
+    $("saveSettingsBtn").disabled = true;
+    const previous = { ...state.settings };
     Object.assign(state.settings, {
       minimize_to_tray: $("setMinTray").checked,
       start_minimized: $("setStartMin").checked,
@@ -1321,18 +2152,22 @@ function wireEvents() {
       local_api_port: Number($("setApiPort").value) || 18428,
     });
     try {
-      const autostartWarning = await saveSettingsSilent();
-      $("settingsModal").classList.add("hidden");
+      const warning = await saveSettingsSilent();
+      settingsChanged = false;
       refreshThumbnails();
       tickPreview();
-      setStatus(
-        autostartWarning
-          ? `偏好设置已保存，但开机自启参数更新失败：${autostartWarning}`
-          : "偏好设置已保存并生效",
-        !!autostartWarning,
-      );
+      if (warning) {
+        $("settingsError").textContent = "设置已写入。 " + warning;
+        setStatus($("settingsError").textContent, true);
+        return;
+      }
+      $("settingsModal").close();
+      setStatus("偏好设置已保存并生效");
     } catch (err) {
-      setStatus(`保存设置失败：${err}`, true);
+      state.settings = previous;
+      $("settingsError").textContent = "保存失败 · " + (err?.message || err);
+    } finally {
+      $("saveSettingsBtn").disabled = false;
     }
   };
 
@@ -1340,14 +2175,18 @@ function wireEvents() {
     if (document.querySelector("dialog[open]") || e.isComposing || profileBusy) return;
     if (e.ctrlKey && e.key.toLowerCase() === "s") {
       e.preventDefault();
-      $("saveProfileBtn").click();
+      saveAll();
+    } else if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "z" &&
+      !e.target.closest("input, textarea, [contenteditable]")) {
+      e.preventDefault();
+      undoEdit();
     } else if (e.key === "Escape") {
       connection.open = false;
-      document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.add("hidden"));
     }
   });
 
   window.addEventListener("focus", async () => {
+    if ($("aiDialog").open || $("aiSummary")) checkAi();
     try {
       state.autostart = await invoke("get_autostart_status");
       renderAutostart();
@@ -1364,23 +2203,26 @@ async function init() {
   state.profileStem = data.profile_stem;
   state.profile = data.profile;
   state.settings = data.settings;
+  state.apiPort = data.api_port;
   state.ports = data.ports;
   state.autostart = data.autostart;
   state.status = data.status;
   state.root = data.app_root;
+  state.portable = !!data.portable;
   state.version = data.version;
-  savedProfile = appliedProfile = JSON.stringify(state.profile);
-  await restoreDraft();
-
-  $("brightnessSlider").value = state.profile.brightness ?? 100;
-  applyBrightnessPreviewFilter();
+  signalledDirty = !!data.editor_dirty;
+  await readDraftFile();
+  drawDeferred();
+  state.dirty = !!data.editor_dirty && !todoDraft;
+  state.following = !!data.status.running;
+  savedProfile = JSON.stringify(state.profile);
+  await restoreDraft(state.dirty ? data.live_draft : null);
+  syncDirty();
+  paintSave();
   renderTopControls();
-  renderPlaylist();
-  renderInspector();
-  refreshThumbnails();
-  tickPreview();
+  renderEditor();
   pollStatus();
   setStatus("就绪");
 }
 
-init();
+init().catch((err) => setStatus("无法打开编辑器 · " + (err?.message || err), true));

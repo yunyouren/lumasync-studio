@@ -1,6 +1,6 @@
 [package]
 name = "lumasync-studio"
-version = "3.1.0"
+version = "3.2.0"
 description = "Lumasync Studio — Rust + Tauri v2 controller for 428x140 secondary screens"
 edition = "2021"
 
@@ -21,6 +21,8 @@ tiny_http = "0.12"
 base64 = "0.22"
 rfd = "0.15"
 sha1_smol = "1"
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
+tempfile = "3.27.0"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

@@ -15,11 +15,12 @@ use std::time::{Duration, Instant};
 
 pub enum BroadcastCmd {
     SetBrightness(u8),
-    UpdateProfile(Profile),
+    UpdateProfile(Profile, String),
     UpdateSettings(AppSettings),
     NextPage,
     PrevPage,
     SelectPage(usize),
+    ResumePage(usize),
     SetLock(bool),
     Refresh,
     Ai(crate::work::Provider, crate::work::Kind),
@@ -39,12 +40,14 @@ pub enum BroadcastCmd {
     Stop,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Clone, Serialize, Default)]
 pub struct BroadcastStatus {
     pub running: bool,
     pub connected: bool,
     pub reconnecting: bool,
     pub blanked: bool,
+    pub no_pages: bool,
+    pub waiting_content: bool,
     pub locked: bool,
     pub port: String,
     pub firmware: String,
@@ -58,6 +61,49 @@ pub struct BroadcastStatus {
     pub renders: u64,
     pub updates: u64,
     pub chunks: u64,
+    // The editor follows the last successful write, not the next scheduled page.
+    pub displayed_page_id: String,
+    pub displayed_page_name: String,
+    pub overlay: bool,
+    pub frame_revision: u32,
+    #[serde(skip)]
+    pub frame: Option<Arc<Canvas2x>>,
+}
+
+impl BroadcastStatus {
+    fn blank_message(&self) -> &'static str {
+        if self.no_pages { "无启用页 · 已熄屏" }
+        else if self.waiting_content { "等待可用内容 · 已熄屏" }
+        else { "小屏已调至零亮度并清屏" }
+    }
+
+    fn clear_frame(&mut self) {
+        self.displayed_page_id.clear();
+        self.displayed_page_name.clear();
+        self.overlay = false;
+        self.frame = None;
+        self.frame_revision = 0;
+    }
+
+    fn record_frame(&mut self, canvas: &Arc<Canvas2x>, overlay: bool, chunks: usize) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT_FRAME: AtomicU32 = AtomicU32::new(1);
+        self.renders += 1;
+        self.updates += u64::from(chunks > 0);
+        self.chunks += chunks as u64;
+        if chunks > 0 || self.frame.is_none() {
+            self.frame = Some(Arc::clone(canvas));
+            self.frame_revision = NEXT_FRAME.fetch_add(1, Ordering::Relaxed);
+        }
+        self.overlay = overlay;
+        if overlay {
+            self.displayed_page_id.clear();
+            self.displayed_page_name.clear();
+        } else {
+            self.displayed_page_id.clone_from(&self.active_page_id);
+            self.displayed_page_name.clone_from(&self.active_page_name);
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -132,6 +178,8 @@ struct Playback {
     profile: Profile,
     idx: usize,
     locked: bool,
+    manual: bool,
+    waiting_content: bool,
     started: Instant,
     toast: Option<Toast>,
 }
@@ -144,6 +192,8 @@ impl Playback {
             settings,
             idx: 0,
             locked: false,
+            manual: false,
+            waiting_content: false,
             started: Instant::now(),
             toast: None,
         }
@@ -156,34 +206,67 @@ impl Playback {
     fn select(&mut self, index: usize) {
         self.idx = index.min(self.pages().count().saturating_sub(1));
         self.started = Instant::now();
+        self.manual = false;
+        self.waiting_content = false;
         self.toast = None;
     }
 
-    fn next_available(&self, ctx: &RenderContext, start: usize) -> usize {
+    fn next_available(&self, ctx: &RenderContext, start: usize) -> Option<usize> {
         let count = self.pages().count();
         self.pages().cycle().skip(start).take(count).enumerate().find_map(|(offset, pg)| {
             let skip = pg.settings.get("skip_idle").and_then(|v| v.as_bool()) == Some(true);
             let idle = skip && match pg.program.as_str() {
-                "todos" | "ai_status" => ctx.work.card(pg.program == "ai_status", 1, false).rows.is_empty(),
+                "todos" => ctx.work.card(false, 1, false).rows.is_empty(),
+                "ai_status" => !ctx.work.ai.lock().unwrap().has_active(Instant::now()),
                 "now_playing" => ctx.media.is_empty(),
                 _ => false,
             };
             (!idle).then_some((start + offset) % count)
-        }).unwrap_or(self.idx)
+        })
+    }
+
+    // Recheck conditional content on events and on the power-policy tick. A
+    // manual selection is shown for one normal dwell, a lock until unlocked.
+    fn display_level(&mut self, ctx: &RenderContext, protected: bool, level: u8) -> u8 {
+        let Some(duration) = self.pages().nth(self.idx).map(|p| p.duration) else {
+            self.toast = None;
+            self.waiting_content = false;
+            return 0;
+        };
+        if protected || level == 0 {
+            self.waiting_content = false;
+            return 0;
+        }
+        self.manual &= self.started.elapsed().as_secs_f64() < duration;
+        self.waiting_content = false;
+        if !self.locked && !self.manual && self.toast.is_none() {
+            match self.next_available(ctx, self.idx) {
+                Some(next) if next != self.idx => self.select(next),
+                None => {
+                    self.waiting_content = true;
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+        level
     }
 
     fn apply(&mut self, cmd: BroadcastCmd, ctx: &RenderContext) -> bool {
         match cmd {
             BroadcastCmd::Stop => return false,
             BroadcastCmd::SetBrightness(v) => self.profile.brightness = v.min(100),
-            BroadcastCmd::UpdateProfile(mut p) => {
+            BroadcastCmd::UpdateProfile(mut p, stem) => {
+                let switching = stem != self.settings.last_profile;
+                self.settings.last_profile = stem;
                 let old = self.pages().nth(self.idx).map(|pg| pg.id.clone());
                 p.brightness = p.brightness.min(100);
                 self.profile = p;
                 let new_index = self.pages().position(|pg| Some(&pg.id) == old.as_ref());
+                if self.pages().next().is_none() { self.locked = false; }
                 match new_index {
                     Some(i) => self.idx = i,
-                    None => self.select(self.idx),
+                    None => self.select(if switching { 0 } else { self.idx }),
                 }
             }
             BroadcastCmd::UpdateSettings(s) => {
@@ -199,11 +282,17 @@ impl Playback {
                         count - 1
                     };
                     self.select((self.idx + step) % count);
+                    self.manual = true;
                 }
             }
-            BroadcastCmd::SelectPage(i) => self.select(i),
+            BroadcastCmd::ResumePage(i) => self.select(i),
+            BroadcastCmd::SelectPage(i) => {
+                self.select(i);
+                self.manual = true;
+            }
             BroadcastCmd::SetLock(value) => {
-                self.locked = value;
+                self.locked = value && self.pages().next().is_some();
+                self.manual = false;
                 self.started = Instant::now();
             }
             BroadcastCmd::Ai(provider, kind) => {
@@ -250,6 +339,9 @@ impl Playback {
         s.locked = self.locked;
         s.active_index = self.idx;
         let pg = self.pages().nth(self.idx);
+        s.no_pages = pg.is_none();
+        s.waiting_content = self.waiting_content;
+        if s.connected && s.blanked { s.message = s.blank_message().into(); }
         s.active_page_id = pg.map(|p| p.id.clone()).unwrap_or_default();
         s.active_page_name = pg.map(|p| p.name.clone()).unwrap_or_default();
     }
@@ -299,7 +391,6 @@ fn run(
             f(&mut s);
         }
     };
-    player.idx = player.next_available(ctx, player.idx);
     update(&|s| {
         *s = BroadcastStatus {
             running: true,
@@ -411,8 +502,21 @@ fn run(
                     None,
                     None,
                 );
-                let blank = blank || effective == 0 || crate::power_events::should_blank(player.settings.follow_display);
-                let effective = if blank { 0 } else { effective };
+                let protected = blank || crate::power_events::should_blank(player.settings.follow_display);
+                if player.toast.as_ref().is_some_and(|t| Instant::now() >= t.until) {
+                    player.toast = None;
+                    frame_due = Instant::now();
+                }
+                let old_index = player.idx;
+                let was_waiting = player.waiting_content;
+                let effective = player.display_level(ctx, protected, effective);
+                let blank = effective == 0;
+                if was_waiting && !blank { player.started = Instant::now(); }
+                if old_index != player.idx || was_waiting != player.waiting_content {
+                    update(&|s| player.publish(s));
+                    last_frame = None;
+                    frame_due = Instant::now();
+                }
                 if initial || blank != blanked || brightness != Some(effective) {
                     // A clear alone does not confirm the hardware brightness setting.
                     let level = screen.set_brightness(effective);
@@ -439,9 +543,10 @@ fn run(
                         s.reconnecting = false;
                         s.error = None;
                         s.blanked = blank;
+                        if initial || blank { s.clear_frame(); }
                         s.effective_brightness = effective;
                         s.message = if blank {
-                            "小屏已调至零亮度并清屏".into()
+                            s.blank_message().into()
                         } else if effective < player.profile.brightness {
                             format!("护屏降亮：{effective}%")
                         } else {
@@ -460,23 +565,21 @@ fn run(
                 return Ok(());
             }
 
-            let mut push = |canvas: Canvas2x| -> Result<(), String> {
+            let mut push = |canvas: Canvas2x, overlay: bool| -> Result<(), String> {
                 canvas.write_rgb565(&mut wire);
                 let chunks = screen.push_rgb565_frame(&wire)?;
-                update(&|s| {
-                    s.renders += 1;
-                    s.updates += u64::from(chunks > 0);
-                    s.chunks += chunks as u64;
-                });
+                let frame = Arc::new(canvas);
+                update(&|s| s.record_frame(&frame, overlay, chunks));
                 Ok(())
             };
             if let Some(toast) = &mut player.toast {
                 last_frame = None;
                 if Instant::now() < toast.until {
                     if !toast.rendered {
-                        push(toast.render(ctx, &theme))?;
+                        push(toast.render(ctx, &theme), true)?;
                         toast.rendered = true;
                     }
+                    policy_due = policy_due.min(toast.until);
                     wake = wake.min(toast.until);
                     return Ok(());
                 }
@@ -485,6 +588,7 @@ fn run(
             }
             let count = player.pages().count();
             if count == 0 {
+                update(&BroadcastStatus::clear_frame);
                 return Ok(());
             }
             if !player.locked && count > 1 {
@@ -494,7 +598,7 @@ fn run(
                     )
                 };
                 if player.started.elapsed() >= duration(player) {
-                    let next = player.next_available(ctx, (player.idx + 1) % count);
+                    let next = player.next_available(ctx, (player.idx + 1) % count).unwrap_or(player.idx);
                     player.select(next);
                     update(&|s| player.publish(s));
                     frame_due = Instant::now();
@@ -518,9 +622,9 @@ fn run(
             }
             if Instant::now() >= frame_due {
                 let pg = player.pages().nth(player.idx).unwrap();
-                let plan = ctx.prepare(pg, &theme);
+                let plan = ctx.prepare(pg, &theme, &player.settings.last_profile, true);
                 if plan.key.is_none() || last_frame != plan.key {
-                    push(ctx.render_prepared(pg, &theme, &plan))?;
+                    push(ctx.render_prepared(pg, &theme, &plan), false)?;
                     last_frame = plan.key;
                 }
                 frame_due = plan.due;
@@ -535,6 +639,7 @@ fn run(
             screen = None;
             update(&|s| {
                 s.connected = false;
+                s.clear_frame();
                 s.blanked = false;
                 s.reconnecting = true;
                 s.error = Some(e.clone());
@@ -552,6 +657,9 @@ fn run(
     }
     update(&|s| {
         s.running = false;
+        s.no_pages = false;
+        s.waiting_content = false;
+        s.clear_frame();
         s.connected = false;
         s.reconnecting = false;
         s.blanked = false;
@@ -566,6 +674,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mirror_tracks_writes_and_ignores_scheduled_and_overlay_pages() {
+        let ctx = RenderContext::new("sans".into());
+        let mut profile = Profile::default();
+        profile.pages[0].enabled = false;
+        let first = &profile.pages[1];
+        let frame = Arc::new(ctx.render_page(first, &ScreenTheme::from_id("warm", ""), ""));
+        let mut player = Playback::new(profile, AppSettings::default());
+        let mut status = BroadcastStatus::default();
+        player.publish(&mut status);
+        assert!(status.displayed_page_id.is_empty());
+        status.record_frame(&frame, false, 20);
+        let first_id = status.displayed_page_id.clone();
+        let revision = status.frame_revision;
+        assert_eq!(first_id, status.active_page_id);
+        player.apply(BroadcastCmd::NextPage, &ctx);
+        player.publish(&mut status);
+        assert_ne!(first_id, status.active_page_id);
+        assert_eq!(first_id, status.displayed_page_id);
+        status.record_frame(&frame, false, 0);
+        assert_eq!(status.frame_revision, revision);
+        assert_eq!(status.displayed_page_id, status.active_page_id);
+        status.record_frame(&frame, true, 1);
+        assert_ne!(status.frame_revision, revision);
+        assert!(status.overlay && status.displayed_page_id.is_empty());
+        assert!(serde_json::to_value(&status).unwrap().get("frame").is_none());
+        status.clear_frame();
+        assert!(status.frame.is_none() && !status.overlay);
+        assert_eq!(status.frame_revision, 0);
+    }
+
+    #[test]
     fn conditional_pages_and_ai_alerts_respect_locks() {
         use crate::work::Kind;
         let ctx = RenderContext::new("sans".into());
@@ -573,7 +712,7 @@ mod tests {
         profile.pages[0].program = "ai_status".into();
         profile.pages[0].settings.insert("skip_idle".into(), true.into());
         let mut player = Playback::new(profile, AppSettings::default());
-        assert_eq!(player.next_available(&ctx, 0), 1);
+        assert_eq!(player.next_available(&ctx, 0), Some(1));
         player.apply(BroadcastCmd::SetLock(true), &ctx);
         player.apply(BroadcastCmd::Ai(crate::work::Provider::Codex, Kind::Priority), &ctx);
         assert!(player.toast.is_none());
@@ -603,7 +742,7 @@ mod tests {
             match attempts {
                 1 => {
                     tx.send(BroadcastCmd::NextPage).unwrap();
-                    tx.send(BroadcastCmd::UpdateProfile(next.clone())).unwrap();
+                    tx.send(BroadcastCmd::UpdateProfile(next.clone(), "default".into())).unwrap();
                     tx.send(BroadcastCmd::SetBrightness(70)).unwrap();
                     tx.send(BroadcastCmd::SetLock(true)).unwrap();
                     tx.send(BroadcastCmd::UpdateSettings(AppSettings {
@@ -633,6 +772,94 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_idle_pages_blank_without_changing_requested_brightness() {
+        let ctx = RenderContext::new("sans".into());
+        let mut profile = Profile::default();
+        profile.pages.truncate(1);
+        profile.pages[0].enabled = false;
+        let mut player = Playback::new(profile.clone(), AppSettings::default());
+        let mut status = BroadcastStatus::default();
+        assert_eq!(player.display_level(&ctx, false, 100), 0);
+        player.publish(&mut status);
+        assert!(status.no_pages && !status.waiting_content);
+        player.apply(BroadcastCmd::SetBrightness(57), &ctx);
+        player.apply(BroadcastCmd::Notify {
+            title:"提醒".into(), body:String::new(), badge:String::new(),
+            accent:String::new(), duration_sec:5.,
+        }, &ctx);
+        assert_eq!(player.display_level(&ctx, false, 57), 0);
+        assert!(player.toast.is_none());
+        assert_eq!(player.profile.brightness, 57);
+        profile.pages[0].enabled = true;
+        profile.brightness = 57;
+        player.apply(BroadcastCmd::UpdateProfile(profile.clone(), "default".into()), &ctx);
+        assert_eq!(player.display_level(&ctx, true, 57), 0);
+        assert_eq!(player.display_level(&ctx, false, 57), 57);
+        profile.pages[0].program = "ai_status".into();
+        profile.pages[0].settings.insert("skip_idle".into(), true.into());
+        player.apply(BroadcastCmd::UpdateProfile(profile.clone(), "default".into()), &ctx);
+        assert_eq!(player.display_level(&ctx, false, 57), 0);
+        player.publish(&mut status);
+        assert!(!status.no_pages && status.waiting_content);
+        player.apply(BroadcastCmd::SelectPage(0), &ctx);
+        assert_eq!(player.display_level(&ctx, false, 57), 57);
+        player.apply(BroadcastCmd::SetLock(true), &ctx);
+        assert_eq!(player.display_level(&ctx, false, 57), 57);
+        profile.pages.clear();
+        player.apply(BroadcastCmd::UpdateProfile(profile, "default".into()), &ctx);
+        assert_eq!(player.display_level(&ctx, false, 57), 0);
+        assert!(!player.locked);
+    }
+
+    #[test]
+    #[ignore = "requires an idle D10 and STUDIO_TEST_PORT, temporarily blanks the physical display"]
+    fn live_empty_rotation_and_recovery() {
+        let port = std::env::var("STUDIO_TEST_PORT").expect("set the test screen's COM port");
+        assert!(crate::protocol::list_ports().iter().any(|p| p.name == port && p.is_lumasync));
+        let mut profile = Profile { brightness: 20, ..Profile::default() };
+        profile.pages.truncate(1);
+        let pg = &mut profile.pages[0];
+        pg.program = "custom_card".into();
+        pg.settings.clear();
+        pg.settings.insert("title".into(), "小屏显示检查".into());
+        pg.settings.insert("subtitle".into(), "检查结束后自动恢复轮播".into());
+        pg.enabled = false;
+        let handle = spawn_broadcaster(
+            profile.clone(), AppSettings::default(), RenderContext::new("sans".into()),
+            Some(port), Arc::default(), Arc::new(|_, _| {}),
+        );
+        let wait = |dark: bool, after: u64| {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                let s = handle.snapshot();
+                if s.connected && s.no_pages == dark && s.blanked == dark
+                    && s.effective_brightness == if dark { 0 } else { 20 }
+                    && if dark { s.frame.is_none() } else { s.updates > after && s.frame.is_some() } {
+                    println!("D10 {} blank={} level={} updates={} chunks={}", s.port, s.blanked,
+                        s.effective_brightness, s.updates, s.chunks);
+                    return s.updates;
+                }
+                assert!(Instant::now() < until, "D10 transition timeout: {}", s.message);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        };
+        assert_eq!(wait(true, 0), 0);
+        profile.pages[0].enabled = true;
+        handle.send(BroadcastCmd::UpdateProfile(profile.clone(), "default".into()));
+        let first = wait(false, 0);
+        profile.pages[0].enabled = false;
+        handle.send(BroadcastCmd::UpdateProfile(profile.clone(), "default".into()));
+        assert_eq!(wait(true, first), first);
+        handle.send(BroadcastCmd::Refresh);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(wait(true, first), first);
+        profile.pages[0].enabled = true;
+        handle.send(BroadcastCmd::UpdateProfile(profile, "default".into()));
+        assert!(wait(false, first) > first);
+        handle.stop();
+    }
+
+    #[test]
     fn empty_profile_then_reordering_keeps_page_index_valid() {
         let ctx = RenderContext::new("sans".into());
         let mut p = Playback::new(Profile::default(), AppSettings::default());
@@ -641,9 +868,9 @@ mod tests {
             pages: vec![],
             ..Profile::default()
         };
-        p.apply(BroadcastCmd::UpdateProfile(empty), &ctx);
+        p.apply(BroadcastCmd::UpdateProfile(empty, "default".into()), &ctx);
         p.apply(BroadcastCmd::PrevPage, &ctx);
-        p.apply(BroadcastCmd::UpdateProfile(Profile::default()), &ctx);
+        p.apply(BroadcastCmd::UpdateProfile(Profile::default(), "default".into()), &ctx);
         assert_eq!(p.idx, 0);
         p.apply(BroadcastCmd::SetBrightness(255), &ctx);
         assert_eq!(p.profile.brightness, 100);

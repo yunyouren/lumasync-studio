@@ -9,6 +9,7 @@ mod instance;
 mod local_api;
 mod nvml;
 mod placement;
+mod portable;
 mod power_events;
 mod power_guard;
 mod programs;
@@ -88,6 +89,25 @@ impl AppState {
         self.profile.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
+    // Saving after a debounced live edit must not restart the same render twice.
+    fn install_profile(&self, mut next: Profile, apply_brightness: bool, stem: &str, switching: bool) {
+        let cmd = {
+            let mut current = self.profile.lock().unwrap();
+            // Tray/API adjustments are transient. An unrelated title edit
+            // must neither undo them nor commit them to the profile file.
+            if !apply_brightness { next.brightness = current.brightness; }
+            if !switching && *current == next { return; }
+            current.brightness = next.brightness;
+            if !switching && *current == next {
+                BroadcastCmd::SetBrightness(next.brightness)
+            } else {
+                current.clone_from(&next);
+                BroadcastCmd::UpdateProfile(next, stem.to_owned())
+            }
+        };
+        if let Some(ref h) = *self.broadcast.lock().unwrap() { h.send(cmd); }
+    }
+
     fn current_theme(&self) -> ScreenTheme {
         let s = self.current_settings();
         ScreenTheme::from_id(&s.theme, &s.wallpaper_path)
@@ -126,15 +146,14 @@ impl AppState {
         }
     }
 
-    fn restart_api(&self) {
-        let old = self.api_server.lock().unwrap().take();
-        if let Some(srv) = old {
-            srv.stop();
-        }
+    fn ensure_api(&self) -> Result<(), String> {
         let s = self.current_settings();
-        if !s.local_api_enabled {
-            return;
+        let mut server = self.api_server.lock().unwrap();
+        if s.local_api_enabled && server.as_ref().is_some_and(|api| api.listening_on(s.local_api_port)) {
+            return Ok(());
         }
+        if let Some(srv) = server.take() { srv.stop(); }
+        if !s.local_api_enabled { return Ok(()); }
         let bcast = Arc::clone(&self.broadcast);
         let bstatus = Arc::clone(&self.broadcast_status);
         let settings_ref = Arc::clone(&self.settings);
@@ -212,10 +231,9 @@ impl AppState {
                 }
             }
         };
-        match start_api_server(s.local_api_port, Arc::clone(&self.broadcast_status), on_cmd) {
-            Ok(srv) => *self.api_server.lock().unwrap() = Some(srv),
-            Err(e) => log_startup_error(&format!("本地 API 启动失败：{e}")),
-        }
+        *server = Some(start_api_server(s.local_api_port, Arc::clone(&self.broadcast_status), on_cmd)
+            .inspect_err(|e| log_startup_error(&format!("本地 API 启动失败：{e}")))?);
+        Ok(())
     }
 }
 
@@ -225,6 +243,8 @@ struct BootstrapPayload {
     themes: Vec<ThemeMeta>,
     profiles: Vec<String>,
     profile_stem: String,
+    editor_dirty: bool,
+    live_draft: Option<Profile>,
     profile: Profile,
     settings: AppSettings,
     ports: Vec<PortInfo>,
@@ -232,6 +252,7 @@ struct BootstrapPayload {
     status: BroadcastStatus,
     api_port: Option<u16>,
     app_root: String,
+    portable: bool,
     version: &'static str,
     build: &'static str,
 }
@@ -261,14 +282,11 @@ fn apply_dark_titlebar(window: &tauri::WebviewWindow) {
     }
 }
 
-fn webview_data_dir() -> std::path::PathBuf {
-    let preferred = app_root().join("cache").join("webview");
-    if std::fs::create_dir_all(&preferred).is_ok() {
-        return preferred;
-    }
-    let fallback = std::env::temp_dir().join("LumasyncStudioWebView");
-    let _ = std::fs::create_dir_all(&fallback);
-    fallback
+fn webview_data_dir() -> Result<std::path::PathBuf, String> {
+    let dir = settings::cache_dir().join("webview");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("无法创建本地缓存，请把程序完整解压到可写目录。{} · {e}", dir.display()))?;
+    Ok(dir)
 }
 
 fn log_startup_error(msg: &str) {
@@ -334,6 +352,17 @@ fn set_editor_dirty(state: tauri::State<'_, AppState>, dirty: bool) {
     state.editor_dirty.store(dirty, Ordering::SeqCst);
 }
 
+#[tauri::command]
+fn close_saved_editor(app: AppHandle) -> Result<(), String> {
+    if app.state::<AppState>().editor_dirty.load(Ordering::SeqCst) {
+        return Err("仍有未保存的编辑".into());
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        win.close().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn request_user_quit(app: &AppHandle) {
     let state = app.state::<AppState>();
     if state.editor_dirty.load(Ordering::SeqCst) {
@@ -370,7 +399,7 @@ fn show_or_create_main_window(app: &AppHandle) -> Result<(), String> {
         apply_dark_titlebar(&win);
         return Ok(());
     }
-    let data_dir = webview_data_dir();
+    let data_dir = webview_data_dir()?;
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Lumasync Studio — 小屏内容工坊")
         .disable_drag_drop_handler()
@@ -410,8 +439,12 @@ fn get_diagnostics(app: AppHandle) -> Value {
 #[tauri::command]
 fn get_bootstrap(state: tauri::State<'_, AppState>) -> BootstrapPayload {
     let s = state.current_settings();
-    let p = state.current_profile();
     let stem = state.profile_stem.lock().unwrap().clone();
+    // A reloaded WebView can have an unsaved live profile in memory. Recovery
+    // must compare the draft with the file, not with its own live copy.
+    let dirty = state.editor_dirty.load(Ordering::SeqCst);
+    let runtime = state.current_profile();
+    let p = Profile::load(&stem).unwrap_or_else(|_| runtime.clone());
     let api_port = state.api_server.lock().unwrap().as_ref().map(|a| a.bound_port);
     let bstatus = state.broadcast_status.lock().unwrap().clone();
     BootstrapPayload {
@@ -419,6 +452,8 @@ fn get_bootstrap(state: tauri::State<'_, AppState>) -> BootstrapPayload {
         themes: theme_catalog(),
         profiles: list_profile_stems(),
         profile_stem: stem,
+        editor_dirty: dirty,
+        live_draft: dirty.then_some(runtime),
         profile: p,
         autostart: autostart::status(s.start_minimized, s.autostart_broadcast, None),
         settings: s,
@@ -426,6 +461,7 @@ fn get_bootstrap(state: tauri::State<'_, AppState>) -> BootstrapPayload {
         status: bstatus,
         api_port,
         app_root: app_root().to_string_lossy().to_string(),
+        portable: portable::is_portable(),
         version: diagnostics::VERSION,
         build: diagnostics::BUILD,
     }
@@ -435,7 +471,8 @@ fn get_bootstrap(state: tauri::State<'_, AppState>) -> BootstrapPayload {
 fn get_preview_frame(state: tauri::State<'_, AppState>, page: ProfilePage, revision: Option<u32>) -> PreviewPayload {
     let theme = state.current_theme();
     let mut cache = state.preview.lock().unwrap();
-    let plan = state.ctx.prepare(&page, &theme);
+    let stem = state.profile_stem.lock().unwrap().clone();
+    let plan = state.ctx.prepare(&page, &theme, &stem, false);
     let synced = revision == Some(cache.revision) && !cache.pixels.is_empty();
     let mut data_url = None;
     if !synced || plan.key.is_none() || cache.key != plan.key {
@@ -461,18 +498,34 @@ fn get_preview_frame(state: tauri::State<'_, AppState>, page: ProfilePage, revis
 #[tauri::command]
 fn get_page_thumbnails(state: tauri::State<'_, AppState>, pages: Vec<ProfilePage>) -> Vec<String> {
     let theme = state.current_theme();
+    let stem = state.profile_stem.lock().unwrap().clone();
     pages
         .iter()
         .map(|pg| {
-            let png = state.ctx.render_page(pg, &theme).to_png_1x();
+            let png = state.ctx.render_page(pg, &theme, &stem).to_png_1x();
             format!("data:image/png;base64,{}", B64.encode(png))
         })
         .collect()
 }
 
+#[derive(Serialize)]
+struct EditorStatus {
+    #[serde(flatten)]
+    status: BroadcastStatus,
+    runtime_brightness: u8,
+    data_url: Option<String>,
+}
+
 #[tauri::command]
-fn get_live_status(state: tauri::State<'_, AppState>) -> BroadcastStatus {
-    state.broadcast_status.lock().unwrap().clone()
+fn get_live_status(state: tauri::State<'_, AppState>, revision: Option<u32>) -> EditorStatus {
+    let status = state.broadcast_status.lock().unwrap().clone();
+    // No PNG work for hidden windows, editing, or an unchanged frame. Release
+    // the broadcaster's lock before encoding; never render a second timeline.
+    let data_url = revision.filter(|&r| r != status.frame_revision)
+        .and(status.frame.as_ref())
+        .map(|frame| format!("data:image/png;base64,{}", B64.encode(frame.to_png_bytes())));
+    let runtime_brightness = state.profile.lock().unwrap().brightness;
+    EditorStatus { status, runtime_brightness, data_url }
 }
 
 #[tauri::command]
@@ -482,48 +535,51 @@ fn profile_command(
     action: settings::ProfileAction,
     target: String,
     profile: Option<Profile>,
+    update_brightness: Option<bool>,
 ) -> Result<settings::Selection, String> {
     let mut stem = state.profile_stem.lock().unwrap();
     if *stem != current { return Err("当前方案已变化，请重新打开编辑器".into()); }
+    let apply_brightness = match action {
+        settings::ProfileAction::Save => update_brightness.unwrap_or(true),
+        settings::ProfileAction::Rename => false,
+        _ => true,
+    };
+    let rename = matches!(action, settings::ProfileAction::Rename);
+    let delete = matches!(action, settings::ProfileAction::Delete);
+    let copy = matches!(action, settings::ProfileAction::Copy);
     let selected = settings::change_profile(
         &app_root(), &mut state.settings.lock().unwrap(), &current, action, &target, profile,
     )?;
     *stem = selected.profile_stem.clone();
-    *state.profile.lock().unwrap() = selected.profile.clone();
-    if let Some(ref h) = *state.broadcast.lock().unwrap() {
-        h.send(BroadcastCmd::UpdateProfile(selected.profile.clone()));
-    }
+    if rename || delete { state.ctx.move_timers(&current, rename.then_some(stem.as_str())); }
+    if copy { state.ctx.move_timers(&stem, None); }
+    state.install_profile(selected.profile.clone(), apply_brightness, &stem, current != *stem);
     Ok(selected)
 }
 
 #[tauri::command]
-fn update_profile_live(state: tauri::State<'_, AppState>, profile: Profile) {
-    let clean = profile.normalize();
-    *state.profile.lock().unwrap() = clean.clone();
-    if let Some(ref h) = *state.broadcast.lock().unwrap() {
-        h.send(BroadcastCmd::UpdateProfile(clean));
-    }
+fn update_profile_live(
+    state: tauri::State<'_, AppState>, current: String, profile: Profile,
+    update_brightness: Option<bool>,
+) -> Result<(), String> {
+    let stem = state.profile_stem.lock().unwrap();
+    if *stem != current { return Err("当前方案已变化，请重新打开编辑器".into()); }
+    state.install_profile(profile.normalize(), update_brightness.unwrap_or(true), &stem, false);
+    Ok(())
 }
 
 #[tauri::command]
-fn start_broadcast(state: tauri::State<'_, AppState>, port: Option<String>) {
+fn start_broadcast(state: tauri::State<'_, AppState>, port: Option<String>) -> Result<(), String> {
+    if !state.current_profile().pages.iter().any(|p| p.enabled) {
+        return Err("请先启用至少一个轮播页面".into());
+    }
     state.start_broadcast_inner(port);
+    Ok(())
 }
 
 #[tauri::command]
 fn stop_broadcast(state: tauri::State<'_, AppState>) {
     state.stop_broadcast_inner();
-}
-
-#[tauri::command]
-fn set_brightness(state: tauri::State<'_, AppState>, value: u8) {
-    let v = value.min(100);
-    if let Ok(mut p) = state.profile.lock() {
-        p.brightness = v;
-    }
-    if let Some(ref h) = *state.broadcast.lock().unwrap() {
-        h.send(BroadcastCmd::SetBrightness(v));
-    }
 }
 
 #[tauri::command]
@@ -537,7 +593,7 @@ fn push_page_once(
         return Err("轮播中无法执行单页推送，请先停止轮播。".into());
     }
     let theme = state.current_theme();
-    let rgb = state.ctx.render_page(&page, &theme).to_rgb888();
+    let rgb = state.ctx.render_page(&page, &theme, &state.current_settings().last_profile).to_rgb888();
     let mut screen = LumasyncScreen::open(port.as_deref())?;
     let fw = screen.handshake()?;
     screen.set_brightness(brightness.min(100))?;
@@ -555,7 +611,7 @@ fn push_poster_once(
     if state.broadcast.lock().unwrap().is_some() {
         return Err("轮播中请先停止轮播，再显示演示海报。".into());
     }
-    let poster_path = app_root().join("demo_poster.png");
+    let poster_path = settings::program_dir().join("demo_poster.png");
     let img = image::open(&poster_path)
         .map_err(|e| format!("读取海报失败 {}: {e}", poster_path.display()))?
         .to_rgba8();
@@ -589,8 +645,8 @@ fn set_page_lock(state: tauri::State<'_, AppState>, locked: bool) {
 }
 
 #[tauri::command]
-fn ai_sources(state: tauri::State<'_, AppState>) -> Vec<work::Provider> {
-    state.ctx.work.ai.lock().unwrap().sources()
+fn ai_sources(state: tauri::State<'_, AppState>) -> Vec<work::SourceActivity> {
+    state.ctx.work.ai.lock().unwrap().activity()
 }
 
 #[tauri::command]
@@ -615,13 +671,16 @@ fn receive_ai(app: &AppHandle, msg: work::Message) {
         if let Some(h) = state.broadcast.lock().unwrap().as_ref() {
             h.send(BroadcastCmd::Ai(provider, kind));
         }
-        let _ = app.emit("ai-update", provider);
+    }
+    // Receipt time also changes for an event that leaves the card unchanged.
+    if app.get_webview_window("main").is_some() {
+        let _ = app.emit("ai-update", json!({"provider": provider, "changed": change.is_some()}));
     }
 }
 
 #[tauri::command]
 fn focus_action(state: tauri::State<'_, AppState>, page: ProfilePage, action: String) {
-    state.ctx.focus_action(&page, &action);
+    state.ctx.focus_action(&state.current_settings().last_profile, &page, &action);
     if let Some(ref h) = *state.broadcast.lock().unwrap() {
         // The editor and broadcaster share the same focus state.
         h.send(BroadcastCmd::Refresh);
@@ -630,6 +689,10 @@ fn focus_action(state: tauri::State<'_, AppState>, page: ProfilePage, action: St
 
 #[tauri::command]
 fn send_test_notify(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    {
+        let s = state.broadcast_status.lock().unwrap();
+        if !s.connected || s.blanked || s.no_pages { return Err("请在小屏已连接并亮屏时测试插播".into()); }
+    }
     if let Some(ref h) = *state.broadcast.lock().unwrap() {
         h.send(BroadcastCmd::Notify {
             title: "Lumasync Studio v3".into(),
@@ -672,8 +735,8 @@ fn save_app_settings_cmd(
     let autostart_update_error = if old.start_minimized != saved.start_minimized
         || old.autostart_broadcast != saved.autostart_broadcast
     {
-        let was_enabled = autostart::status(old.start_minimized, old.autostart_broadcast, None).enabled;
-        if was_enabled {
+        let before = autostart::status(old.start_minimized, old.autostart_broadcast, None);
+        if before.enabled && !before.other_install && !before.can_rebind {
             autostart::refresh_existing(saved.start_minimized, saved.autostart_broadcast)
                 .err()
                 .map(|e| e.message)
@@ -685,10 +748,8 @@ fn save_app_settings_cmd(
     };
     state.ctx.set_clock_font(&saved.clock_font);
     *state.settings.lock().unwrap() = saved.clone();
-    if old.local_api_enabled != saved.local_api_enabled || old.local_api_port != saved.local_api_port
-    {
-        state.restart_api();
-    }
+    // A previous bind may have failed even if the saved port has not changed.
+    let api_update_error = state.ensure_api().err();
     if let Some(ref h) = *state.broadcast.lock().unwrap() {
         h.send(BroadcastCmd::UpdateSettings(saved.clone()));
     }
@@ -696,6 +757,7 @@ fn save_app_settings_cmd(
     Ok(json!({
         "settings": saved,
         "api_port": api_port,
+        "api_update_error": api_update_error,
         "autostart": autostart::status(saved.start_minimized, saved.autostart_broadcast, None),
         "autostart_update_error": autostart_update_error
     }))
@@ -714,7 +776,15 @@ fn set_autostart(
     method: Option<String>,
 ) -> Result<autostart::AutostartStatus, autostart::AutostartError> {
     let s = state.current_settings();
-    if enabled {
+    let before = autostart::status(s.start_minimized, s.autostart_broadcast, None);
+    let rebind = method.as_deref() == Some("rebind");
+    if before.other_install || before.can_rebind != rebind || (rebind && !enabled) {
+        return Err(autostart::AutostartError { permission_denied: false,
+            message: "启动项已变化或属于另一份程序，请重新检查。未修改启动项。".into() });
+    }
+    if rebind {
+        autostart::refresh_existing(s.start_minimized, s.autostart_broadcast)?;
+    } else if enabled {
         let m = method.unwrap_or_else(|| "registry".into());
         autostart::enable(s.start_minimized, s.autostart_broadcast, &m).inspect_err(|e| {
             log_startup_error(&format!("自启登记失败：{}", e.message));
@@ -778,7 +848,7 @@ fn pick_file(title: Option<String>) -> Option<String> {
     if let Some(t) = title {
         dlg = dlg.set_title(&t);
     }
-    dlg.pick_file().map(|p| p.to_string_lossy().to_string())
+    dlg.pick_file().map(|p| settings::relative_path(&app_root(), &p))
 }
 
 #[tauri::command]
@@ -787,7 +857,7 @@ fn pick_folder(title: Option<String>) -> Option<String> {
     if let Some(t) = title {
         dlg = dlg.set_title(&t);
     }
-    dlg.pick_folder().map(|p| p.to_string_lossy().to_string())
+    dlg.pick_folder().map(|p| settings::relative_path(&app_root(), &p))
 }
 
 // ---------------------------------------------------------------------------
@@ -814,7 +884,7 @@ fn run_selftest() -> i32 {
             settings,
         };
         let t0 = std::time::Instant::now();
-        let rgb = ctx.render_page(&page, &theme).to_rgb888();
+        let rgb = ctx.render_page(&page, &theme, "").to_rgb888();
         let ok = rgb.len() == 428 * 140 * 3;
         if !ok {
             all_ok = false;
@@ -854,6 +924,7 @@ fn run_selftest() -> i32 {
         "version": diagnostics::VERSION,
         "build": diagnostics::BUILD,
         "root": app_root().to_string_lossy(),
+        "portable": portable::is_portable(),
         "program_count": checks.len(),
         "profiles": list_profile_stems(),
         "error_card_ok": err_ok,
@@ -877,12 +948,29 @@ fn load_tray_icon() -> TauriImage<'static> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "--export-portable") {
+        let result = match &args[2..] {
+            [path] => std::path::absolute(path).map_err(|e| e.to_string()).and_then(|path| {
+                portable::prepare()?;
+                portable::export(&path)
+            }),
+            _ => Err("请指定一个新的 ZIP 文件路径".into()),
+        };
+        match result {
+            Ok(output) => { let _ = instance::print_report(&json!({"export": output})); }
+            Err(error) => {
+                let _ = instance::print_report(&json!({"error": error}));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("--ai-hooks") {
         let result = match args.get(2).and_then(|arg| serde_json::from_value::<work::Provider>(json!(arg)).ok()) {
             Some(provider) if args.len() == 4 => match args[3].as_str() {
-                "enable" => ai_hooks::ai_hooks(provider, Some(true)),
-                "remove" => ai_hooks::ai_hooks(provider, Some(false)),
-                "status" => ai_hooks::ai_hooks(provider, None),
+                "enable" => ai_hooks::ai_hooks(provider, Some(true), None),
+                "remove" => ai_hooks::ai_hooks(provider, Some(false), None),
+                "status" => ai_hooks::ai_hooks(provider, None, None),
                 _ => Err("无效操作".into()),
             },
             _ => Err("无效来源".into()),
@@ -911,6 +999,7 @@ fn main() {
         }
         Ok(Some(control)) => {
             if let Err(message) = instance::run(control) {
+                let _ = instance::print_report(&json!({"error": message}));
                 log_startup_error(&message);
                 std::process::exit(1);
             }
@@ -919,6 +1008,10 @@ fn main() {
         Ok(None) => {}
     }
     if args.iter().any(|a| a == "--selftest") {
+        if let Err(e) = portable::prepare() {
+            let _ = instance::print_report(&json!({"error":e}));
+            std::process::exit(1);
+        }
         std::process::exit(run_selftest());
     }
     let start_minimized = args.iter().any(|a| a == "--minimized");
@@ -926,15 +1019,26 @@ fn main() {
         Ok(Some(handle)) => handle,
         Ok(None) => {
             if start_minimized || args.iter().any(|a| a == "--autostart-broadcast") { return; }
+            if let Some(exe) = instance::other_running_copy() {
+                show_error_dialog("另一份 Lumasync Studio 正在运行",
+                    &format!("请先从托盘退出下方程序，再打开此副本，以免使用错误的方案。\n{exe}"));
+                return;
+            }
             if instance::show().is_ok() { return; }
             show_error_dialog("Lumasync Studio 已运行", "正在运行的版本未响应。请退出旧版，再打开新版。");
             return;
         }
         Err(e) => {
-            log_startup_error(&format!("检查单实例失败：{e}"));
+            let msg = format!("无法检查已运行的程序 · {e}\n{}", portable::LOCATION_HINT);
+            log_startup_error(&msg);
+            if !start_minimized { show_error_dialog("Lumasync Studio 启动受限", &msg); }
             std::process::exit(1);
         }
     };
+    if let Err(e) = portable::prepare() {
+        show_error_dialog("便携版目录不可写", &e);
+        return;
+    }
     let autostart_broadcast = args.iter().any(|a| a == "--autostart-broadcast");
     diagnostics::trim_weather(&settings::cache_dir());
     diagnostics::log(&format!("启动 v{} #{}，托盘={start_minimized} 自动轮播={autostart_broadcast}",
@@ -998,7 +1102,12 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             quit_studio,
             set_editor_dirty,
+            close_saved_editor,
             get_bootstrap,
+            portable::read_drafts,
+            portable::store_drafts,
+            portable::collect_media,
+            portable::export_portable,
             get_diagnostics,
             get_preview_frame,
             get_page_thumbnails,
@@ -1007,7 +1116,6 @@ fn main() {
             update_profile_live,
             start_broadcast,
             stop_broadcast,
-            set_brightness,
             push_page_once,
             push_poster_once,
             nav_page,
@@ -1120,11 +1228,11 @@ fn main() {
 
             let state = app.state::<AppState>();
             app.manage(power_events::Notifications::register(&state.broadcast));
-            state.restart_api();
+            let _ = state.ensure_api();
             if autostart_broadcast {
                 state.start_broadcast_inner(None);
                 if let Some(ref handle) = *state.broadcast.lock().unwrap() {
-                    if let Some(i) = resume_page { handle.send(BroadcastCmd::SelectPage(i)); }
+                    if let Some(i) = resume_page { handle.send(BroadcastCmd::ResumePage(i)); }
                     if resume_lock { handle.send(BroadcastCmd::SetLock(true)); }
                 }
             }
@@ -1139,6 +1247,8 @@ fn main() {
             if let WindowEvent::Resized(size) = event {
                 let asleep = size.width == 0 || size.height == 0 || window.is_minimized().unwrap_or(false);
                 let state = window.state::<AppState>();
+                // Leave the event loop alive until the pending disk write completes.
+                let asleep = asleep && !state.editor_dirty.load(Ordering::SeqCst);
                 if state.editor_asleep.swap(asleep, Ordering::SeqCst) != asleep {
                     if let Some(win) = window.app_handle().get_webview_window("main") {
                         set_editor_sleep(&win, asleep);
@@ -1150,15 +1260,12 @@ fn main() {
                 let min_to_tray = st.current_settings().minimize_to_tray;
                 if min_to_tray && !st.quit_requested.load(Ordering::SeqCst) {
                     placement::save(window.app_handle());
-                    // Retain a dirty editor while suspended. Release clean WebViews completely.
+                    // Closing during debounce must flush first. A failed write
+                    // leaves the window open with its draft and retry controls.
                     api.prevent_close();
                     if tray_ready(window.app_handle()) {
                         if st.editor_dirty.load(Ordering::SeqCst) {
-                            if let Some(win) = window.app_handle().get_webview_window("main") {
-                                st.editor_asleep.store(true, Ordering::SeqCst);
-                                set_editor_sleep(&win, true);
-                                let _ = win.hide();
-                            }
+                            let _ = window.emit("editor-close-request", ());
                         } else {
                             st.editor_asleep.store(false, Ordering::SeqCst);
                             let _ = window.destroy();

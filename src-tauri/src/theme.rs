@@ -10,6 +10,27 @@ impl Rgba {
         Self(r, g, b, 255)
     }
 
+    fn luminance(self) -> f32 {
+        let linear = |v: u8| {
+            let x = v as f32 / 255.;
+            if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * linear(self.0) + 0.7152 * linear(self.1) + 0.0722 * linear(self.2)
+    }
+
+    pub fn contrast(self, other: Self) -> f32 {
+        let a = self.luminance();
+        let b = other.luminance();
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    pub fn badge_text(self, preferred: Self) -> Self {
+        if self.contrast(preferred) >= 4.5 { return preferred; }
+        let black = Self::rgb(0, 0, 0);
+        let white = Self::rgb(255, 255, 255);
+        if self.contrast(black) > self.contrast(white) { black } else { white }
+    }
+
     pub const fn with_alpha(self, a: u8) -> Self {
         Self(self.0, self.1, self.2, a)
     }
@@ -17,6 +38,7 @@ impl Rgba {
 
 pub fn parse_hex_color(input: &str, default: Rgba) -> Rgba {
     let s = input.trim().trim_start_matches('#');
+    if !s.is_ascii() { return default; }
     let hex = if s.len() == 3 {
         let mut expanded = String::with_capacity(6);
         for c in s.chars() {
@@ -185,7 +207,7 @@ impl ScreenTheme {
                 wallpaper_path: if wallpaper_path.trim().is_empty() {
                     None
                 } else {
-                    Some(wallpaper_path.trim().to_string())
+                    Some(crate::settings::media_path(wallpaper_path).to_string_lossy().into_owned())
                 },
                 wallpaper_scrim: 145,
             },
@@ -210,6 +232,17 @@ impl ScreenTheme {
                 wallpaper_path: None,
                 wallpaper_scrim: 0,
             },
+        }
+    }
+}
+
+#[test]
+fn badge_foregrounds_cover_user_colors_and_all_themes() {
+    for theme in ["warm", "dark", "cyber", "oled", "wallpaper"] {
+        let t = ScreenTheme::from_id(theme, "");
+        for fill in [t.accent_primary, t.accent_ok, Rgba::rgb(255, 255, 255),
+            Rgba::rgb(255, 238, 0), Rgba::rgb(117, 117, 117), Rgba::rgb(5, 10, 20)] {
+            assert!(fill.contrast(fill.badge_text(t.badge_fg_dark)) >= 4.5);
         }
     }
 }

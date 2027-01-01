@@ -25,6 +25,8 @@ pub struct AutostartStatus {
     pub command: Option<String>,
     pub expected: String,
     pub matches_current: bool,
+    pub other_install: bool,
+    pub can_rebind: bool,
     pub shortcut_path: String,
     pub shortcut_exists: bool,
     pub shortcut_command: Option<String>,
@@ -320,6 +322,35 @@ fn remove_link(lnk: &Path) -> Result<bool, AutostartError> {
     Ok(true)
 }
 
+// Only replace a stale path that clearly belongs to a generated Studio entry.
+// A disconnected drive or lack of access is not evidence that we own a live copy.
+pub(crate) fn missing_studio(exe: &str) -> bool {
+    let path = Path::new(exe);
+    path.is_absolute()
+        && !exe.starts_with(['\\', '/'])
+        && path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("LumasyncStudio.exe"))
+        && path.ancestors().last().is_some_and(Path::is_dir)
+        && matches!(path.try_exists(), Ok(false))
+}
+
+fn startup_target(command: &str) -> Option<&str> {
+    let (path, flags) = command.trim().strip_prefix('"')?.split_once('"')?;
+    flags.split_whitespace().all(|s| matches!(s, "--minimized" | "--autostart-broadcast")).then_some(path)
+}
+
+fn ownership(current: &str, registry: Option<&str>, link: Option<&str>, unreadable: bool) -> (bool, bool) {
+    let mut foreign = unreadable;
+    let mut stale = false;
+    for entry in [registry, link].into_iter().flatten() {
+        match startup_target(entry) {
+            Some(path) if path.eq_ignore_ascii_case(current) => {}
+            Some(path) if missing_studio(path) => stale = true,
+            _ => foreign = true,
+        }
+    }
+    (foreign, !foreign && stale)
+}
+
 pub fn status(minimized: bool, autostart_broadcast: bool, folder: Option<&Path>) -> AutostartStatus {
     let (command, err) = read_reg_value(VALUE_NAME);
     let (official, off_err) = read_reg_value(OFFICIAL_VALUE_NAME);
@@ -352,6 +383,8 @@ pub fn status(minimized: bool, autostart_broadcast: bool, folder: Option<&Path>)
         })
         .unwrap_or(false);
 
+    let (other_install, can_rebind) = ownership(&exp_target, command.as_deref(), sc_cmd.as_deref(),
+        err.is_some() || (sc_exists && sc_info.is_none()));
     let reg_disabled = command.is_some() && disabled_by_windows("Run", VALUE_NAME);
     let sc_disabled = sc_exists && folder.is_none()
         && disabled_by_windows("StartupFolder", lnk.file_name().and_then(|s| s.to_str()).unwrap_or(SHORTCUT_NAME));
@@ -371,6 +404,8 @@ pub fn status(minimized: bool, autostart_broadcast: bool, folder: Option<&Path>)
         command,
         expected,
         matches_current: reg_matches || sc_matches,
+        other_install,
+        can_rebind,
         shortcut_path: lnk.to_string_lossy().to_string(),
         shortcut_exists: sc_exists,
         shortcut_command: sc_cmd,
@@ -488,6 +523,21 @@ pub fn disable() -> Result<bool, AutostartError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_a_copy_never_takes_over_a_live_or_custom_entry() {
+        let current = r"C:\new\LumasyncStudio.exe";
+        let cmd = format!(r#""{current}" --minimized"#);
+        assert_eq!(ownership(current, Some(&cmd), None, false), (false, false));
+        let live = format!(r#""{}""#, std::env::current_exe().unwrap().display());
+        assert_eq!(ownership(current, Some(&live), None, false), (true, false));
+        assert_eq!(ownership(current, Some("custom --flags"), None, false), (true, false));
+        let old = std::env::current_exe().unwrap().parent().unwrap().join("old portable/LumasyncStudio.exe");
+        let moved = format!(r#""{}" --minimized"#, old.display());
+        assert_eq!(ownership(current, None, Some(&moved), false), (false, true));
+        assert_eq!(ownership(current, Some(&live), Some(&moved), false), (true, false));
+        assert_eq!(ownership(current, None, Some(&moved), true), (true, false));
+    }
 
     #[test]
     fn startup_folder_shortcut_roundtrip() {

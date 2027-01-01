@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 const SCAN: Duration = Duration::from_secs(2);
-const MAX_FILES: usize = 4096;
+pub(crate) const MAX_FILES: usize = 4096;
 const MAX_SOURCES: usize = 8;
 const MAX_DECODED: usize = 16;
 const MAX_FRAMES: usize = 512;
@@ -156,6 +156,12 @@ struct Source {
     next_scan: Instant,
 }
 
+pub(crate) fn is_image(path: &Path) -> bool {
+    path.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
+        ["png", "jpg", "jpeg", "webp", "bmp", "gif"].iter().any(|x| ext.eq_ignore_ascii_case(x))
+    })
+}
+
 fn scan(path: &Path) -> Vec<PathBuf> {
     if path.is_file() {
         return vec![path.to_owned()];
@@ -165,13 +171,7 @@ fn scan(path: &Path) -> Vec<PathBuf> {
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|p| {
-            p.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
-                ["png", "jpg", "jpeg", "webp", "bmp", "gif"]
-                    .iter()
-                    .any(|x| ext.eq_ignore_ascii_case(x))
-            }) && p.is_file()
-        })
+        .filter(|p| is_image(p) && p.is_file())
         .take(MAX_FILES)
         .collect::<Vec<_>>();
     files.sort();
@@ -238,7 +238,7 @@ impl Gallery {
                 image: Err("相册为空或路径无效"),
             };
         }
-        let period = Duration::from_secs_f64(interval.clamp(1., 86400.)).as_nanos();
+        let period = Duration::from_secs_f64(interval.clamp(1., 120.)).as_nanos();
         let elapsed = now.saturating_duration_since(started).as_nanos();
         let target = &source.files[((elapsed / period) % count as u128) as usize];
         if count > 1 {
