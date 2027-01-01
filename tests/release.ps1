@@ -1,7 +1,7 @@
 # Default checks only simulate processes. -TestRuntime additionally launches an isolated
 # copy of the installed application with HTTP off and a nonexistent serial port.
 # -TestPortable runs only headless ZIP selftests and exports synthetic data.
-param([switch]$TestRuntime, [switch]$TestPortable)
+param([switch]$TestRuntime, [switch]$TestPortable, [string]$ArchivePath)
 $ErrorActionPreference = "Stop"
 $project = Split-Path -Parent $PSScriptRoot
 . (Join-Path $project "build_release.ps1")
@@ -126,7 +126,10 @@ function Test-StudioPortableZip([string]$Path, [string]$Work) {
 
 try {
     [void][IO.Directory]::CreateDirectory($sandbox)
-    if ($TestPortable) { Test-StudioPortableZip $ZipPath $sandbox }
+    if ($TestPortable) {
+        if (-not $ArchivePath) { $ArchivePath = $ZipPath }
+        Test-StudioPortableZip (Resolve-Path -LiteralPath $ArchivePath).ProviderPath $sandbox
+    }
     $new = Join-Path $sandbox "new.bin"
     [IO.File]::WriteAllText($new, "version2")
     $batch = @()

@@ -2,7 +2,7 @@
 
 Windows 桌面小屏控制器，适用于 428×140 RGB565 USB 小屏。
 
-[下载 Windows x64 便携版](https://github.com/yunyouren/lumasync-studio/releases/latest/download/LumasyncStudio-portable.zip) · [版本说明与校验值](https://github.com/yunyouren/lumasync-studio/releases/latest) · [快速开始](#快速开始)
+[下载 Windows x64 安装版](https://github.com/yunyouren/lumasync-studio/releases/latest/download/LumasyncStudio-Setup.exe) · [下载便携版](https://github.com/yunyouren/lumasync-studio/releases/latest/download/LumasyncStudio-portable.zip) · [版本说明与校验值](https://github.com/yunyouren/lumasync-studio/releases/latest) · [快速开始](#快速开始)
 
 ![编辑器预览](docs/assets/editor-wide.png)
 
@@ -30,7 +30,14 @@ Lumasync Studio 使用 Rust + Tauri v2，提供内容编辑、串口通信、低
 
 ## 快速开始
 
-下载 `LumasyncStudio-portable.zip`，将整个压缩包解压到普通可写文件夹，双击 `LumasyncStudio.exe`。请保留同级的 `data` 文件夹。Windows 需要 WebView2 运行时。
+两个版本使用相同的主程序，适用于 Windows 10 / 11 x64，需要 [Microsoft Edge WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)。
+
+| 版本 | 适用场景 | 使用方法 |
+| --- | --- | --- |
+| [安装版 EXE](https://github.com/yunyouren/lumasync-studio/releases/latest/download/LumasyncStudio-Setup.exe) | 在固定电脑上使用 | 运行 `LumasyncStudio-Setup.exe`，按向导为当前用户安装，可创建桌面快捷方式。 |
+| [便携版 ZIP](https://github.com/yunyouren/lumasync-studio/releases/latest/download/LumasyncStudio-portable.zip) | 随身携带、独立配置 | 将整个 ZIP 解压到可写文件夹，保留 `data` 目录，双击 `LumasyncStudio.exe`。 |
+
+当前发布文件未做代码签名。可以在 PowerShell 中使用 `Get-FileHash .\LumasyncStudio-Setup.exe -Algorithm SHA256`，与同一版本的 `.sha256` 文件核对。
 
 1. 连接兼容的小屏设备。
 2. 启动程序并选择串口。
@@ -38,7 +45,13 @@ Lumasync Studio 使用 Rust + Tauri v2，提供内容编辑、串口通信、低
 4. 点击「开始轮播」。选择「跟随轮播」查看最近成功发送给小屏的画面，切回「编辑预览」只看选中页。拖动亮度滑块后松手即可应用。
 5. 在「设置」中按需开启开机自启和护屏。自启开关立即生效，其他偏好修改后点击「保存并生效」。
 
-## 携带、升级和备份
+## 安装版升级与卸载
+
+默认位置为 `%LOCALAPPDATA%\Programs\LumasyncStudio`，无需管理员权限。升级前请从托盘退出，运行新版安装包并沿用原目录。已有方案、待办、草稿、插件和设置会保留。请将两个版本放在不同目录，同一时间运行一份。
+
+在 Windows「设置 → 应用 → 已安装的应用」中卸载。卸载程序保留个人数据，会移除指向本副本的标准开机启动项。若已接入 AI 工具，请在卸载前从「管理 AI 接入」中按需移除，卸载程序不修改这些工具的全局配置。
+
+## 便携版携带、升级和备份
 
 便携版通过程序旁的 `data/` 识别。首次启动会生成两份示例方案。偏好设置、方案、待办、暂存草稿、窗口布局、素材、插件和运行缓存均保存在 `data/` 内。在「设置」里可以查看运行模式，在「启动诊断」里可以核对实际数据目录。
 
@@ -62,7 +75,7 @@ Lumasync Studio 使用 Rust + Tauri v2，提供内容编辑、串口通信、低
 
 ## 内容与轮播
 
-- `showcase` 展示全部 10 种内置内容。安装版升级只替换与旧版原始文件完全一致的展示方案，保留自定义方案和删除记录。
+- `showcase` 展示全部 10 种内置内容。安装向导只在首次建立方案目录时提供示例，升级会保留自定义方案和删除记录。
 - 番茄钟首次轮播到该页或手动控制时开始。预览与缩略图只读取计时状态，各方案分别计时。
 - 新倒计时默认指向下一个元旦，手动设置的日期会保留。天气更新失败时会标明缓存或暂不可用，程序会自动重试。
 - 勾选 AI 的「无活动会话时跳过」后，已结束、中断或长时间未更新的会话不会单独触发自动轮播。仍可手动选页或锁页。
@@ -87,15 +100,22 @@ Lumasync Studio 使用 Rust + Tauri v2，提供内容编辑、串口通信、低
 
 ## 开发与发布
 
+在 Windows x64 上使用 Rust MSVC 工具链、PowerShell、Python、Playwright 和 Edge。构建安装包需要 [Inno Setup 7 x64](https://jrsoftware.org/isdl.php) 及自带的简体中文语言文件。若未自动找到编译器，可用 `$env:ISCC_EXE` 指定 `ISCC.exe` 的完整路径。首次构建前使用 `cargo fetch --manifest-path src-tauri/Cargo.toml --locked` 准备依赖。
+
 ~~~powershell
-cargo test --manifest-path src-tauri/Cargo.toml --locked --offline
-python tests/editor.py
-.\tests\release.ps1
-.\build_release.ps1
-.\tests\release.ps1 -TestPortable
+# 编译并验证两个版本，包含安装、升级、卸载、便携迁移和编辑器测试。不会更新本机应用或上传。
+.\publish_release.ps1
+
+# 仅制作安装包和便携包，并生成各自的 SHA-256 文件，输出到 cache\packages
+.\build_release.ps1 -PackagesOnly
+
+# 只制作便携包，不需要安装包编译器
+.\build_release.ps1 -PackagesOnly -SkipSetup
 ~~~
 
-构建脚本会检查公开 ZIP 解压后能否独立运行。指定 `-PortableDir` 可以选择本地便携版输出目录，`-SkipInstall` 可跳过更新安装版。命令行可使用 `.\LumasyncStudio.exe --export-portable "D:\备份\我的便携版.zip"` 导出当前副本已落盘的内容。导出不会覆盖同名包。
+`.\build_release.ps1` 默认还会更新本机程序和项目旁的便携版。`-SkipInstall` 可跳过更新本机安装版，`-PortableDir` 可指定本地便携版目录。`.\LumasyncStudio.exe --export-portable "D:\备份\我的便携版.zip"` 可导出当前副本已落盘的私人内容，导出不会覆盖同名包。
+
+维护者发布新版本时，先同步版本号、提交并推送相应的 `v主版本.次版本.修订号` 标签。确认 GitHub CLI 指向目标仓库后执行 `.\publish_release.ps1 -Publish`。脚本先生成草稿，核对安装包、便携包和两个校验文件后再公开发布。可用 `-NotesFile` 指定发布说明。不要将个人便携包作为发布附件。
 
 ## 许可证
 

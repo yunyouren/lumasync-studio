@@ -2,6 +2,8 @@
 param(
     [switch]$SkipTests,
     [switch]$SkipZip,
+    [switch]$SkipSetup,
+    [switch]$PackagesOnly,
     [switch]$SkipInstall,
     [switch]$Rollback,
     [string]$PortableDir
@@ -12,7 +14,9 @@ $WorkspaceDir = Split-Path -Parent $PSScriptRoot
 if (-not $PortableDir) { $PortableDir = Join-Path $WorkspaceDir "LumasyncStudio" }
 $PortableDir = [IO.Path]::GetFullPath($PortableDir).TrimEnd('\')
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\LumasyncStudio"
-$ZipPath = Join-Path $WorkspaceDir "LumasyncStudio-portable.zip"
+$PackageDir = if ($PackagesOnly) { Join-Path $PSScriptRoot "cache\packages" } else { $WorkspaceDir }
+$ZipPath = Join-Path $PackageDir "LumasyncStudio-portable.zip"
+$SetupPath = Join-Path $PackageDir "LumasyncStudio-Setup.exe"
 $ExeName = "LumasyncStudio.exe"
 $PublicAssets = @(
     "README.md", "LICENSE", "demo_poster.png",
@@ -251,6 +255,55 @@ function New-StudioArchive([string]$Stage, [string]$Destination) {
     } finally { $archive.Dispose() }
 }
 
+function Get-StudioCompiler {
+    $installed = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $paths = @(
+        $env:ISCC_EXE
+        (Join-Path $PSScriptRoot "cache\tools\inno-7.1.1\ISCC.exe")
+        $installed.Source
+        "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe"
+        "$env:ProgramFiles\Inno Setup 7\ISCC.exe"
+        "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe"
+    )
+    foreach ($path in $paths) {
+        if ($path -and [IO.File]::Exists($path)) { return $path }
+    }
+    throw "Install Inno Setup 7 x64 or set ISCC_EXE to ISCC.exe. Use -SkipSetup for a ZIP-only build."
+}
+
+function New-StudioInstaller([string]$Stage, [string]$Compiler) {
+    $exe = Join-Path $Stage $ExeName
+    Assert-StudioPublicBinary $exe
+    $script = Join-Path $PSScriptRoot 'installer\LumasyncStudio.iss'
+    $output = Join-Path $Stage 'LumasyncStudio-Setup.exe'
+    $log = Join-Path $Stage 'compiler.log'
+    $temp = $env:TEMP
+    $tmp = $env:TMP
+    try {
+        $env:TEMP = $env:TMP = [IO.Directory]::CreateDirectory((Join-Path $Stage "compiler-temp")).FullName
+        & $Compiler --no-ide-signtools "--define=Stage=$Stage" "--output-dir=$Stage" $script *> $log
+        if ($LASTEXITCODE -ne 0 -or -not [IO.File]::Exists($output)) {
+            throw "Installer build failed. $(Get-Content -LiteralPath $log -Tail 10 | Out-String)"
+        }
+    } finally {
+        $env:TEMP = $temp
+        $env:TMP = $tmp
+    }
+    Assert-StudioPublicBinary $output
+    if ((Get-Item -LiteralPath $output).VersionInfo.ProductVersion.Trim() -ne (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion) {
+        throw "Installer version does not match the program."
+    }
+    & (Join-Path $PSScriptRoot 'tests\installer.ps1') -Installer $output -Reference $exe
+    return $output
+}
+
+function Add-StudioPackage([array]$Files, [string]$Package, [string]$Destination) {
+    $hash = (Get-FileHash -LiteralPath $Package -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText("$Package.sha256", "$hash  $(Split-Path -Leaf $Destination)`n", [Text.Encoding]::ASCII)
+    $Files + @(@{source=$Package; target=$Destination; backup=$null},
+               @{source="$Package.sha256"; target="$Destination.sha256"; backup=$null})
+}
+
 function Publish-StudioRelease([array]$Files, $Session, [string]$Build) {
     $prepared = [Collections.Generic.List[object]]::new()
     $txn = [guid]::NewGuid().ToString("N")
@@ -362,8 +415,13 @@ function Invoke-StudioRelease {
     if ($PortableDir -eq $InstallDir -or $PortableDir -eq $PSScriptRoot) {
         throw "Choose a separate portable directory, outside the source and installed application."
     }
+    if ($PackagesOnly -and ($Rollback -or ($SkipSetup -and $SkipZip))) {
+        throw "Package-only builds need at least one output and cannot roll back installed applications."
+    }
+    if (-not $SkipSetup -and -not $Rollback) { $compiler = Get-StudioCompiler }
     $dirs = @($PortableDir)
     if (-not $SkipInstall) { $dirs = @($InstallDir, $PortableDir) }
+    if ($PackagesOnly) { $dirs = @() }
     if ($Rollback) {
         $source = Get-StudioBackup $dirs[0]
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "No previous build at $source" }
@@ -423,12 +481,16 @@ function Invoke-StudioRelease {
                 throw "Unpacked ZIP did not initialize its own portable data."
             }
             Write-Host "Portable ZIP selftest passed: isolated data and both stock profiles."
-            $files += @{source=$archive; target=$ZipPath; backup=$null}
+            $files = Add-StudioPackage $files $archive $ZipPath
         }
-        $session = Get-StudioSession $binaries
+        if (-not $SkipSetup -and -not $Rollback) {
+            $setup = New-StudioInstaller $stage $compiler
+            $files = Add-StudioPackage $files $setup $SetupPath
+        }
+        $session = if (-not $PackagesOnly) { Get-StudioSession $binaries }
         foreach ($dir in $dirs) { Copy-StudioAssets $dir -Portable:($dir -eq $PortableDir) }
         Publish-StudioRelease $files $session $report.build
-        if (-not $SkipInstall) { Set-StudioShortcut }
+        if (-not $PackagesOnly -and -not $SkipInstall) { Set-StudioShortcut }
         Write-Host "Verified release $($report.version) #$($report.build) SHA256 $((Get-FileHash -LiteralPath $exe).Hash)"
         foreach ($file in $files) { Write-Host "  $($file.target)" }
     } finally {
